@@ -68,6 +68,15 @@ class HostCacheTests(unittest.TestCase):
         self.assertEqual(ssh.target_hosts(), [])
         self.run.assert_not_called()
 
+    def test_utf8_with_bom_and_non_ascii_comment_is_read_regardless_of_locale(self):
+        # Í is 0xC3 0x8D in UTF-8; the cp1252 code page has no character for 0x8D.
+        self.config.write_bytes('﻿Host zeta alpha\n# Ítem géré\nHost git-service\n'.encode('utf-8'))
+        self.assertEqual(ssh.configured_hosts(self.config), ['zeta', 'alpha', 'git-service'])
+        self.assertEqual(ssh.target_hosts(), ['alpha', 'zeta'])
+        self.run.reset_mock()
+        self.assertEqual(ssh.target_hosts(), ['alpha', 'zeta'])
+        self.run.assert_not_called()
+
     def test_content_change_invalidates_even_with_identical_size_and_timestamp(self):
         ssh.target_hosts()
         original = self.config.stat()
@@ -178,14 +187,14 @@ class HostCacheTests(unittest.TestCase):
         included.write_text('Host alpha\n')
         self.config.write_text('Include included.conf\nHost zeta\n')
         ssh.target_hosts()
-        real_read = Path.read_text
+        real_read = Path.read_bytes
 
-        def read(path, *args, **kwargs):
+        def read(path):
             if path == included:
                 raise PermissionError('unreadable include')
-            return real_read(path, *args, **kwargs)
+            return real_read(path)
 
-        with patch.object(Path, 'read_text', read):
+        with patch.object(Path, 'read_bytes', read):
             self.run.reset_mock()
             ssh.target_hosts()
             ssh.target_hosts()

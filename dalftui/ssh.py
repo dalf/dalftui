@@ -58,11 +58,14 @@ def host_config_snapshot(path):
             return
         visited.add(config)
         try:
-            contents = config.read_text()
-        except (OSError, UnicodeError):
+            data = config.read_bytes()
+        except OSError:
             cacheable = False
             return
-        dependencies.append([str(config), hashlib.sha256(contents.encode('utf-8')).hexdigest()])
+        dependencies.append([str(config), hashlib.sha256(data).hexdigest()])
+        # OpenSSH reads bytes; decode as UTF-8 regardless of the locale code page,
+        # accepting a BOM, so one stray byte cannot hide every alias in the file.
+        contents = data.decode('utf-8-sig', errors='replace')
         for line in contents.splitlines():
             match = re.match(r'\s*(\w+)(?:\s*=\s*|\s+)(.*)', line)
             if not match:
@@ -190,7 +193,8 @@ def configured_tag(host):
     args = [ssh_executable(), '-G', '-o', 'CanonicalizeHostname=no',
             '-F', str(SSH_CONFIG), '--', host]
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(args, capture_output=True, encoding='utf-8',
+                                errors='replace', timeout=10)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f'Could not read the SSH tag for {host}: {error}') from error
     if result.returncode:
@@ -254,7 +258,7 @@ def connection_details(host):
     """Evaluate only the selected destination, using the connection's SSH options."""
     try:
         result = subprocess.run([*ssh_base(host), '-G', '--', host], capture_output=True,
-                                text=True, timeout=5)
+                                encoding='utf-8', errors='replace', timeout=5)
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError(f'Could not read SSH details for {host}: {error}') from error
     if result.returncode:
@@ -327,24 +331,43 @@ def connect_selection(selection, transport=None):
 
 
 def configured_login(host):
-    """Let OpenSSH resolve User, with a fallback marker to distinguish its local-user default."""
+    """Let OpenSSH resolve User, with fallback markers to distinguish its local-user default."""
     marker = f'__dalftui_unset_user_{os.getpid()}__'
     with tempfile.TemporaryDirectory(prefix='dalftui-ssh-config-') as directory:
         if sys.platform == 'win32':
             from .windows import ssh as windows_ssh
             windows_ssh.secure_ssh_directory(directory)
         wrapper = Path(directory) / 'config'
-        content = ''
+        include = ''
         if SSH_CONFIG.exists():
             quoted = str(SSH_CONFIG).replace('\\', '\\\\').replace('"', '\\"')
-            content = f'Include "{quoted}"\n'
-        wrapper.write_text(content + f'Host *\n    User {marker}\n')
-        result = subprocess.run([ssh_executable(), '-G', '-F', str(wrapper), '--', host],
-                                capture_output=True, text=True, timeout=10)
-        if result.returncode:
-            raise RuntimeError(result.stderr.strip() or 'Could not read SSH configuration')
-        user = next((line.split(None, 1)[1] for line in result.stdout.splitlines()
-                     if line.startswith('user ')), marker)
+            include = f'Include "{quoted}"\n'
+
+        def resolve(content, *options):
+            wrapper.write_text(content, encoding='utf-8')
+            # OpenSSH prints UTF-8 whatever the locale code page.
+            result = subprocess.run([ssh_executable(), '-G', *options, '-F', str(wrapper), '--', host],
+                                    capture_output=True, encoding='utf-8', errors='replace',
+                                    timeout=10)
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or 'Could not read SSH configuration')
+            return next((line.split(None, 1)[1] for line in result.stdout.splitlines()
+                         if line.startswith('user ')), marker)
+
+        # OpenSSH keeps the first User it obtains. The first pass, without DNS, decides
+        # most hosts; the marker claims User when no block on that pass set it.
+        user = resolve(include + f'Host *\n    User {marker}\n', '-o', 'CanonicalizeHostname=no')
+        if user != marker or not include:
+            return None if user == marker else user
+        # Canonicalization or a user's Match final re-parses the configuration, and
+        # blocks matching the canonical name can set User then. Match canonical applies
+        # only on such a pass; Match final would request one that ssh itself skips.
+        # Placed first, the marker claims any such pass; without one, User is unset.
+        if resolve(f'Match canonical\n    User {marker}\nMatch all\n' + include) != marker:
+            return None
+        # Placed last, it claims User only when no block on that pass set it, so a
+        # configured name equal to ssh's local-account default is still recognized.
+        user = resolve(include + f'Match canonical\n    User {marker}\n')
         return None if user == marker else user
 
 

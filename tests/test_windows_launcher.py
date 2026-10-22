@@ -344,6 +344,7 @@ raise SystemExit(status)
             self.assertEqual(command[0], str(native))
             wrapper = Path(command[command.index('-F') + 1])
             self.assertTrue(wrapper.read_text(encoding='utf-8').startswith('Host *\n    User '))
+            self.assertIn('CanonicalizeHostname=no', command)
             return subprocess.CompletedProcess(command, 0, 'user alice\n', '')
 
         with (patch.object(sys, 'platform', 'win32'),
@@ -363,7 +364,8 @@ raise SystemExit(status)
                           {'capture_output': True, 'check': True, 'timeout': 5}))
         self.assertFalse(Path(directory).exists())
         self.assertEqual(observations[2][1],
-                         {'capture_output': True, 'text': True, 'timeout': 10})
+                         {'capture_output': True, 'encoding': 'utf-8', 'errors': 'replace',
+                          'timeout': 10})
 
     def test_windows_acl_errors_stop_shared_login_preparation(self):
         failures = (
@@ -930,6 +932,41 @@ else:
         with patch.object(picker, 'SSH_CONFIG', config):
             self.assertEqual(picker.configured_login('vm-alias'), 'alice')
             self.assertIsNone(picker.configured_login('another-alias'))
+
+    def test_username_follows_the_passes_that_plain_ssh_makes(self):
+        if not shutil.which(picker.ssh_executable()):
+            self.skipTest('OpenSSH is not installed')
+        if sys.platform == 'win32':
+            windows_ssh.secure_ssh_directory(self.root)
+        # An address HostName is canonical without DNS, so OpenSSH re-parses the
+        # configuration and then matches blocks against it, as for a domain name.
+        address = 'Host vm-alias\n    HostName 127.0.0.1\nHost 127.0.0.1\n    User {}\n'
+        # A configured User may equal the local account that OpenSSH uses by default.
+        local = next(line.split(None, 1)[1] for line in subprocess.run(
+            [picker.ssh_executable(), '-G', '-F', os.devnull, '--', 'vm-alias'],
+            capture_output=True, encoding='utf-8', check=True, timeout=10).stdout.splitlines()
+                     if line.startswith('user '))
+        cases = (
+            ('CanonicalizeHostname yes\n' + address.format('alice'), 'alice'),
+            ('CanonicalizeHostname yes\n' + address.format(f'"{local}"'), local),
+            ('CanonicalizeHostname yes\nHost vm-alias\n    HostName 127.0.0.1\n', None),
+            (address.format('alice'), None),
+            ('Match canonical\n    User alice\n', None),
+            ('Match final host vm-alias\n    User alice\n', 'alice'),
+            (f'Match final host vm-alias\n    User "{local}"\n', local),
+            ('Host vm-alias\n    User alice\nMatch final\n    User bob\n', 'alice'),
+            ('Host vm-alias\n    Port 2222\nMatch host other\n    User bob\n', None),
+            # č is C4 8D in UTF-8; the cp1252 code page has no character for 0x8D.
+            ('Host vm-alias\n    User kučera\n', 'kučera'),
+            ('CanonicalizeHostname yes\n' + address.format('josé'), 'josé'),
+        )
+        # A non-ASCII path must survive the UTF-8 wrapper's Include.
+        config = self.root / 'configuration é'
+        for content, user in cases:
+            with self.subTest(content=content):
+                config.write_text(content, encoding='utf-8')
+                with patch.object(picker, 'SSH_CONFIG', config):
+                    self.assertEqual(picker.configured_login('vm-alias'), user)
 
 
 if __name__ == '__main__':
