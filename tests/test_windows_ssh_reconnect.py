@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -427,6 +428,15 @@ class PosixKeyReaderTests(unittest.TestCase):
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
         before = termios.tcgetattr(slave)
+        # Read the echo like a real terminal would: on macOS, TCSADRAIN on
+        # restore waits until the master side has read all pending output.
+        def drain():
+            try:
+                while os.read(master, 1024):
+                    pass
+            except OSError:
+                pass
+        threading.Thread(target=drain, daemon=True).start()
         os.write(master, b'typed for a frozen session')
         stream = os.fdopen(os.dup(slave), 'r')
         self.addCleanup(stream.close)
