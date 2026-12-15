@@ -1,4 +1,5 @@
 """Desktop SSH picker and kitty tab, Terminal.app or iTerm2 window launching."""
+from contextlib import contextmanager
 try:
     import curses
 except ImportError:
@@ -30,6 +31,64 @@ def set_terminal_title(title):
     except (OSError, UnicodeError):
         # An unsupported terminal or output encoding must not block SSH.
         pass
+
+
+# Modes that a remote tmux or editor may leave on when its connection dies:
+# alternate screen, hidden cursor, colors, mouse and focus reports, bracketed
+# paste, application keys, and xterm/kitty keyboard enhancements.
+TERMINAL_MODES_RESET = ('\x1b[?1049l\x1b[?25h\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l'
+                        '\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[>4m\x1b[<u')
+
+
+def reset_terminal_modes():
+    """Make the terminal readable again after a connection ended abruptly."""
+    if not sys.stdout.isatty():
+        return
+    try:
+        sys.stdout.write(TERMINAL_MODES_RESET)
+        sys.stdout.flush()
+    except (OSError, UnicodeError):
+        pass
+
+
+@contextmanager
+def key_reader():
+    """Yield read(timeout): one key press, as text, or None when none came in time.
+
+    The terminal returns to its previous mode on exit, also after Ctrl+C, which
+    still interrupts. Keys typed before, such as those meant for a frozen
+    session, are discarded. Raise OSError without a usable terminal.
+    """
+    import select
+    import termios
+    try:
+        descriptor = sys.stdin.fileno()
+        saved = termios.tcgetattr(descriptor)
+    except (AttributeError, ValueError, termios.error) as error:
+        raise OSError(f'No terminal to read keys from: {error}') from error
+
+    def read(timeout):
+        if not select.select([descriptor], [], [], max(timeout, 0))[0]:
+            return None
+        # A multi-byte key, such as an arrow, arrives as one read.
+        data = os.read(descriptor, 64)
+        return data.decode('utf-8', errors='replace') if data else '\x04'
+
+    try:
+        # Without line editing or echo; Ctrl+C still interrupts.
+        keys = termios.tcgetattr(descriptor)
+        keys[3] &= ~(termios.ICANON | termios.ECHO)
+        keys[6][termios.VMIN], keys[6][termios.VTIME] = 1, 0
+        termios.tcsetattr(descriptor, termios.TCSANOW, keys)
+        termios.tcflush(descriptor, termios.TCIFLUSH)
+        yield read
+    except termios.error as error:
+        raise OSError(f'Could not read keys: {error}') from error
+    finally:
+        try:
+            termios.tcsetattr(descriptor, termios.TCSADRAIN, saved)
+        except termios.error:
+            pass
 
 
 class PickerScreen:

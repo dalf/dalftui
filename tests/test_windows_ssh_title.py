@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,7 +94,7 @@ class SshTitleTests(unittest.TestCase):
                 with self.subTest(host=host, platform=platform, bridge=prepared):
                     output = io.StringIO()
                     with (patch.object(sys, 'platform', platform),
-                          patch.object(picker, 'configured_login', return_value=user) as lookup,
+                          patch.object(picker, 'configured_settings', return_value=picker.SshSettings(user)) as lookup,
                           patch.object(adapter, 'set_terminal_title') as set_title,
                           patch('builtins.input', return_value=login or '') as prompt,
                           patch.object(picker, 'EditorBridge') as bridge,
@@ -111,7 +111,7 @@ class SshTitleTests(unittest.TestCase):
                         run.assert_called_once()
                         self.assertEqual(run.call_args.args[0], command.return_value)
                         expected = (host, login, bridge.return_value) if prepared else (host, login)
-                        command.assert_called_once_with(*expected, host_label=title)
+                        command.assert_called_once_with(*expected, host_label=title, tab_key=ANY)
                     lookup.assert_called_once_with(host)
                     set_title.assert_called_once_with(title)
                     if login:
@@ -125,7 +125,7 @@ class SshTitleTests(unittest.TestCase):
     def test_connect_on_linux_does_not_call_windows_title_api(self):
         output = io.StringIO()
         with (patch.object(sys, 'platform', 'linux'),
-              patch.object(picker, 'configured_login', return_value='alice'),
+              patch.object(picker, 'configured_settings', return_value=picker.SshSettings('alice')),
               patch.object(windows_ssh, 'set_terminal_title') as set_title,
               patch.object(picker, 'EditorBridge'),
               patch.object(picker, 'prepare_editor_credentials', return_value=False),

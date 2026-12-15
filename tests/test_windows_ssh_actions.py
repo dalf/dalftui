@@ -229,10 +229,10 @@ class ActionDispatchTests(unittest.TestCase):
 
     def test_unknown_saved_check_fails_before_credentials_or_ssh(self):
         with (patch.object(ssh, 'saved_checks', return_value=[]),
-              patch.object(ssh, 'configured_login') as login, patch.object(ssh, 'EditorBridge') as bridge,
+              patch.object(ssh, 'configured_settings') as settings, patch.object(ssh, 'EditorBridge') as bridge,
               patch('builtins.input', return_value=''), redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO())):
             self.assertEqual(ssh.connect('prod', mode='check', check='missing'), 1)
-            login.assert_not_called()
+            settings.assert_not_called()
             bridge.assert_not_called()
 
 

@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -846,7 +846,7 @@ else:
                         self.assertTrue(bridge.stopped.is_set())
                         self.assertEqual(bridge.listener.fileno(), -1)
                 output = io.StringIO()
-                with (patch.object(picker, 'configured_login', return_value='alice'),
+                with (patch.object(picker, 'configured_settings', return_value=picker.SshSettings('alice')),
                       patch.object(picker, 'EditorBridge', return_value=bridge),
                       patch.object(picker, 'prepare_editor_credentials', return_value=True,
                                    side_effect=prepare_error) as prepare,
@@ -885,7 +885,7 @@ else:
         with (patch.object(sys, 'platform', 'win32'),
               patch.dict(os.environ, {'WT_SESSION': 'terminal-session', 'TERM_PROGRAM': '', 'COLORTERM': ''}),
               patch.object(output, 'isatty', return_value=True) as isatty,
-              patch.object(picker, 'configured_login', return_value='alice'),
+              patch.object(picker, 'configured_settings', return_value=picker.SshSettings('alice')),
               patch.object(picker, 'EditorBridge'),
               patch.object(picker, 'prepare_editor_credentials', return_value=False),
               patch.object(windows_ssh, 'set_terminal_title'),
@@ -894,16 +894,18 @@ else:
               redirect_stdout(output)):
             self.assertEqual(picker.connect('vm-alias', 'tcp'), 0)
         isatty.assert_called_once_with()
-        command.assert_called_once_with('vm-alias', None, rgb=True, host_label='alice@vm-alias')
+        command.assert_called_once_with('vm-alias', None, rgb=True, host_label='alice@vm-alias',
+                                        tab_key=ANY)
 
     def test_connect_without_remote_dalftui_never_starts_or_forwards_the_bridge(self):
         output = io.StringIO()
-        with (patch.object(picker, 'configured_login', return_value='alice'),
+        with (patch.object(picker, 'configured_settings', return_value=picker.SshSettings('alice')),
               patch.object(picker, 'EditorBridge') as bridge,
               patch.object(picker, 'prepare_editor_credentials', return_value=False) as prepare,
               patch.object(picker, 'cleanup_editor_bridge') as cleanup,
               patch.object(picker.subprocess, 'run',
                            return_value=subprocess.CompletedProcess(['ssh'], 0)) as run,
+              patch.object(picker.secrets, 'token_hex', return_value='0123456789abcdef'),
               patch.dict(os.environ, {vscode.SOCKET_ENV: 'stale-endpoint',
                                       vscode.TOKEN_ENV: 'stale-token',
                                       'TMUX': 'local-session', 'TMUX_PANE': '%9'}),
@@ -915,7 +917,8 @@ else:
         self.assertTrue(prepare.call_args.kwargs['check_installation'])
         run.assert_called_once()
         command = run.call_args.args[0]
-        self.assertEqual(command, picker.ssh_command('vm-alias', host_label='alice@vm-alias'))
+        self.assertEqual(command, picker.ssh_command('vm-alias', host_label='alice@vm-alias',
+                                                      tab_key='0123456789abcdef'))
         self.assertNotIn('-R', command)
         self.assertNotIn('ExitOnForwardFailure=yes', command)
         for name in (vscode.SOCKET_ENV, vscode.TOKEN_ENV, 'TMUX', 'TMUX_PANE'):

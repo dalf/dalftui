@@ -414,6 +414,21 @@ class SessionOwnerTests(unittest.TestCase):
         return self.wait_for(lambda: self.tmux('list-panes', '-t', '$0', '-F', '#{pane_id}').split(),
                              'no pane')[0]
 
+    def test_the_tab_key_names_the_client_but_never_reaches_panes(self):
+        key = '0123456789abcdef'
+        env = dict(self.env, SSH_CONNECTION='10.8.0.2 51000 10.8.0.1 22', dalftui_tab_key=key)
+        client = Client(self, ['/bin/sh', str(STARTER)], env)
+        self.wait_for(lambda: self.tmux('show-options', '-t', '$0', '-qv', '@dalftui_tab').strip() == key,
+                      'the session did not record its tab')
+        self.wait_for(lambda: self.owned_by('$0', client), 'the launcher did not attach')
+        tab = os.fsencode(f'DALFTUI_TAB={key}')
+        tmux_client = self.clients('$0')[0]
+        self.assertIn(tab, Path(f'/proc/{tmux_client}/environ').read_bytes().split(b'\0'))
+        # The server started from this client; its configuration keeps the key out of panes.
+        self.assertNotIn('DALFTUI_TAB=', self.tmux('show-environment', '-g'))
+        pane = self.tmux('list-panes', '-t', '$0', '-F', '#{pane_pid}').split()[0]
+        self.assertNotIn(tab, Path(f'/proc/{pane}/environ').read_bytes().split(b'\0'))
+
     def start_laptop(self):
         laptop = self.connect('10.8.0.2', self.laptop_agent)
         alias = self.wait_for(self.alias, 'the launcher gave the session no alias')

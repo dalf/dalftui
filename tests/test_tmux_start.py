@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 STARTER = ROOT / 'bin/tmux-start.sh'
 # Without an SSH host label the session drops any label an earlier launch left.
 UNLABELLED = [';', 'set-option', '-u', '@dalftui_host']
+TAB_KEY = '0123456789abcdef'
+TAB_OPTION = [';', 'set-option', '@dalftui_tab', TAB_KEY]
 REMOTE = '10.8.0.9 50000 10.8.0.1 22'
 TAKEOVER_MESSAGE = "printf '%s\\n' 'Another terminal took over this tmux session.'; sleep 3"
 
@@ -29,7 +31,9 @@ if 'TMUX' in os.environ or 'TMUX_PANE' in os.environ:
     sys.exit(99)
 rows = os.environ.get('TEST_SESSION_ROWS', '')
 if args[0] == 'list-sessions':
-    print(rows, end='')
+    # A reconnect first looks for its tab's session, with its recorded key.
+    tab_lookup = any('@dalftui_tab' in arg for arg in args)
+    print(os.environ.get('TEST_TAB_ROWS', '') if tab_lookup else rows, end='')
     sys.exit(0)
 if args[0] == 'list-clients':
     print(os.environ.get('TEST_CLIENT_ROWS', ''), end='')
@@ -60,6 +64,9 @@ if args[0] == 'detach-client':
     sys.exit(0)
 with open(os.environ['TEST_COMMAND_LOG'], 'wb') as log:
     log.write(b''.join(os.fsencode(arg) + b'\\n' for arg in args))
+if 'TEST_TAB_LOG' in os.environ:
+    with open(os.environ['TEST_TAB_LOG'], 'w', encoding='utf-8') as log:
+        log.write(os.environ.get('DALFTUI_TAB', '<unset>'))
 # Stand in for the pane: record what reaches the terminal once tmux starts.
 if 'TEST_PANE_INPUT' in os.environ:
     import select, time
@@ -322,6 +329,83 @@ class TmuxStartTests(unittest.TestCase):
         self.assertEqual(self.detached(), [['detach-client', '-s', '$9', '-E', TAKEOVER_MESSAGE]])
         self.assertEqual(self.command(), ['attach-session', '-d', '-t', '$9',
                                           ';', 'set-option', '@dalftui_host', label])
+
+    def tab_client(self, key=TAB_KEY):
+        """A process standing in for a tmux client, with a tab key or none."""
+        env = dict(self.env)
+        if key is not None:
+            env['DALFTUI_TAB'] = key
+        process = subprocess.Popen(['sleep', '30'], env=env)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process.pid
+
+    def reconnect(self, tab_rows, client_rows, rows='$5 1 0\n$6 0 work\n', **env):
+        env = {'SSH_CONNECTION': REMOTE, 'dalftui_tab_key': TAB_KEY, 'dalftui_reconnect': '1', **env}
+        return self.run_starter(rows, '', TEST_TAB_ROWS=tab_rows, TEST_CLIENT_ROWS=client_rows, **env)
+
+    def test_a_tab_key_names_the_session_and_only_its_client(self):
+        tab_log = self.directory / 'tab'
+        for key, expected, option in ((TAB_KEY, TAB_KEY, TAB_OPTION),
+                                      ('ABCDEF;x', '<unset>', []), ('', '<unset>', [])):
+            with self.subTest(key=key):
+                # A key inherited from elsewhere never names this client.
+                result = self.run_starter('', dalftui_tab_key=key, DALFTUI_TAB='fedcba9876543210',
+                                          TEST_TAB_LOG=str(tab_log))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.command(), ['new-session', '-A', '-D', '-s', '0', *UNLABELLED,
+                                                  *option])
+                self.assertEqual(tab_log.read_text(), expected)
+
+    @unittest.skipUnless(Path('/proc/self/environ').exists(), 'Client keys are read from /proc')
+    def test_a_reconnect_takes_over_its_own_stale_session_without_asking(self):
+        stale = self.tab_client()
+        result = self.reconnect(f'$5 1 {TAB_KEY} 0\n$6 0 - work\n', f'$5 {stale} 1 1 /dev/pts/3\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(self.detached(), [['detach-client', '-s', '$5', '-E', TAKEOVER_MESSAGE]])
+        self.assertEqual(self.command(), ['attach-session', '-d', '-t', '$5', *UNLABELLED, *TAB_OPTION])
+
+    @unittest.skipUnless(Path('/proc/self/environ').exists(), 'Client keys are read from /proc')
+    def test_a_reconnect_follows_its_client_into_a_switched_session(self):
+        # The tab recorded $5, then its client switched to $6 inside tmux.
+        stale = self.tab_client()
+        result = self.reconnect(f'$5 0 {TAB_KEY} 0\n$6 1 - work\n', f'$6 {stale}\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.detached(), [['detach-client', '-s', '$6', '-E', TAKEOVER_MESSAGE]])
+        self.assertEqual(self.command(), ['attach-session', '-d', '-t', '$6', *UNLABELLED, *TAB_OPTION])
+
+    @unittest.skipUnless(Path('/proc/self/environ').exists(), 'Client keys are read from /proc')
+    def test_a_reconnect_attaches_its_own_detached_session(self):
+        result = self.reconnect(f'$5 1 - 0\n$6 0 {TAB_KEY} work\n$7 0 - other\n', '')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.detach_log.exists())
+        self.assertEqual(self.command(), ['attach-session', '-d', '-t', '$6', *UNLABELLED, *TAB_OPTION])
+
+    @unittest.skipUnless(Path('/proc/self/environ').exists(), 'Client keys are read from /proc')
+    def test_a_reconnect_asks_when_its_session_is_not_only_its_own(self):
+        own, manual, other = self.tab_client(), self.tab_client(None), self.tab_client('fedcba9876543210')
+        cases = (
+            ('manual attach', f'$5 1 {TAB_KEY} 0\n', f'$5 {manual}\n', {}),
+            ('another tab client', f'$5 1 {TAB_KEY} 0\n', f'$5 {other}\n', {}),
+            ('mixed clients', f'$5 2 {TAB_KEY} 0\n', f'$5 {own}\n$5 {manual}\n', {}),
+            ('unreadable client', f'$5 1 {TAB_KEY} 0\n', '$5 999999999\n', {}),
+            ('another tab took it', '$5 1 fedcba9876543210 0\n', f'$5 {own}\n', {}),
+            ('ops session', f'$7 1 {TAB_KEY} dalftui-ops-1\n', f'$7 {own}\n', {}),
+            ('two detached', f'$5 0 {TAB_KEY} 0\n$6 0 {TAB_KEY} work\n', '', {}),
+            ('clients in two sessions', f'$5 1 {TAB_KEY} 0\n$6 1 - work\n', f'$5 {own}\n$6 {own}\n', {}),
+            ('switched into a foreign session', f'$5 0 {TAB_KEY} 0\n$6 2 - work\n',
+             f'$6 {own}\n$6 {manual}\n', {}),
+            ('first connection', f'$5 1 {TAB_KEY} 0\n', f'$5 {own}\n', {'dalftui_reconnect': ''}),
+        )
+        for name, tab_rows, client_rows, env in cases:
+            with self.subTest(name):
+                result = self.reconnect(tab_rows, client_rows, **env)
+                # Without a terminal, the usual choice refuses; nothing was taken over.
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('needs a terminal', result.stderr)
+                self.assert_nothing_started()
+                self.assertFalse(self.detach_log.exists())
 
     def test_current_state_decides_between_attach_and_takeover(self):
         # The list said detached, but another terminal attached meanwhile.
@@ -719,6 +803,59 @@ class RealTmuxStartTests(unittest.TestCase):
                 self.wait_for(lambda typed=typed: typed.exists() and typed.read_bytes().endswith(b'z\n'),
                               'the pane got no input')
                 self.assertEqual(typed.read_bytes(), b'z\n')
+
+    def tab_launch(self, address, key, *, reconnect=False):
+        env = dict(self.env, SSH_CONNECTION=f'{address} 52000 10.8.0.1 22', dalftui_tab_key=key)
+        if reconnect:
+            env['dalftui_reconnect'] = '1'
+        return Terminal(self, ['/bin/sh', str(STARTER)], env=env, cwd=self.directory)
+
+    @unittest.skipUnless(Path('/proc/self/environ').exists(), 'Client keys are read from /proc')
+    def test_a_reconnecting_tab_resumes_its_session_from_its_stale_client(self):
+        key = '00112233445566778899aabbccddeeff'
+        self.tmux('new-session', '-d', '-s', 'work', 'sleep 600')
+        laptop = self.tab_launch('10.8.0.2', key)
+        self.wait_for(lambda: self.tmux('show-options', '-t', 'work', '-qv', '@dalftui_tab').strip()
+                      == key, 'the session did not record its tab')
+        self.wait_for(lambda: len(self.clients('work')) == 1, 'the session was not attached')
+        # The laptop slept: its client still counts as attached when the tab
+        # reconnects, where a new connection would be asked what to do.
+        resumed = self.tab_launch('10.8.0.3', key, reconnect=True)
+        self.assertEqual(laptop.finish(10), 0, laptop.text())
+        self.assertIn('Another terminal took over this tmux session.', laptop.text())
+        self.wait_for(lambda: len(self.clients('work')) == 1 and resumed.process.poll() is None,
+                      'the reconnect did not resume the session')
+        self.assertNotIn(b'tmux sessions', resumed.output)
+        # Another terminal attaching by hand makes the next reconnect ask.
+        manual = Terminal(self, [shutil.which('tmux'), '-f', '/dev/null', 'attach-session', '-t', 'work'],
+                          env=dict(self.env, SSH_CONNECTION='10.8.0.4 52000 10.8.0.1 22'),
+                          cwd=self.directory)
+        self.wait_for(lambda: len(self.clients('work')) == 2, 'the manual client did not attach')
+        asked = self.tab_launch('10.8.0.5', key, reconnect=True)
+        asked.expect('Choice [n]: ')
+        asked.send('q')
+        self.assertEqual(asked.finish(), 0, asked.text())
+        self.assertIn('tmux sessions on', asked.text())
+        self.assertIsNone(resumed.process.poll())
+        self.assertIsNone(manual.process.poll())
+
+    @unittest.skipUnless(Path('/proc/self/environ').exists(), 'Client keys are read from /proc')
+    def test_a_reconnect_resumes_the_session_its_client_switched_to(self):
+        key = '00112233445566778899aabbccddeeff'
+        self.tmux('new-session', '-d', '-s', 'work', 'sleep 600')
+        laptop = self.tab_launch('10.8.0.2', key)
+        self.wait_for(lambda: len(self.clients('work')) == 1, 'the session was not attached')
+        self.tmux('new-session', '-d', '-s', 'other', 'sleep 600')
+        client = self.tmux('list-clients', '-t', 'work', '-F', '#{client_name}').strip()
+        self.tmux('switch-client', '-c', client, '-t', 'other')
+        self.wait_for(lambda: len(self.clients('other')) == 1, 'the client did not switch')
+        # work still records the tab, but the tab was using other.
+        resumed = self.tab_launch('10.8.0.3', key, reconnect=True)
+        self.assertEqual(laptop.finish(10), 0, laptop.text())
+        self.wait_for(lambda: len(self.clients('other')) == 1 and resumed.process.poll() is None,
+                      'the reconnect did not resume the switched session')
+        self.assertEqual(self.clients('work'), [])
+        self.assertNotIn(b'tmux sessions', resumed.output)
 
     def test_a_lone_detached_session_is_attached_automatically(self):
         self.tmux('new-session', '-d', '-s', 'work', 'sleep 600')

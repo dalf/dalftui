@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -293,9 +293,14 @@ os.execv(os.environ['TEST_SH'], shlex.split(sys.argv[-1]))
         self.assertEqual(len(commands), 3)
         for command in commands:
             self.assertEqual(command[command.index('--') + 1], host)
-        self.assertEqual(self.log.read_text().splitlines(),
+        tmux_command = self.log.read_text().splitlines()
+        self.assertEqual(tmux_command[:9],
                          ['new-session', '-A', '-D', '-s', '0', ';', 'set-option', '@dalftui_host',
                           "alice@prod-é;$(probe)'"])
+        # The tab's key, the same across its reconnects, names its session.
+        self.assertEqual(tmux_command[9:12], [';', 'set-option', '@dalftui_tab'])
+        self.assertRegex(tmux_command[12], r'\A[0-9a-f]{16}\Z')
+        self.assertEqual(len(tmux_command), 13)
         self.assertEqual(policy_log.read_text(), 'copied-policy\n')
         self.assertFalse(policy.exists())
         self.assertFalse((remote_home / '.config/dalftui').exists())
@@ -399,7 +404,7 @@ class TerminalColorTests(unittest.TestCase):
 
         output = TerminalOutput()
         with (patch.dict(os.environ, {'WT_SESSION': 'terminal-session', 'TERM_PROGRAM': ''}),
-              patch.object(picker, 'configured_login', return_value='alice'),
+              patch.object(picker, 'configured_settings', return_value=picker.SshSettings('alice')),
               patch.object(picker, 'EditorBridge'),
               patch.object(picker, 'prepare_editor_credentials', return_value=False),
               patch.object(terminal, 'set_terminal_title'),
@@ -408,7 +413,8 @@ class TerminalColorTests(unittest.TestCase):
                            return_value=subprocess.CompletedProcess(['ssh'], 0)),
               redirect_stdout(output)):
             self.assertEqual(picker.connect('server'), 0)
-        command.assert_called_once_with('server', None, rgb=True, host_label='alice@server')
+        command.assert_called_once_with('server', None, rgb=True, host_label='alice@server',
+                                        tab_key=ANY)
 
     def test_host_label_with_a_final_semicolon_is_not_passed_to_tmux(self):
         script = picker.ssh_command('server', host_label='alice@prod;')[-1]

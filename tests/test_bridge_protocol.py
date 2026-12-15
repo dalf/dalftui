@@ -245,15 +245,45 @@ class BootstrapCompatibilityTests(unittest.TestCase):
         self.assertIn('[new-session][-A][-D][-s][0][;][set-option]', words)
         self.assertNotIn('SSH_AUTH_SOCK', words)
 
-    def assert_session_credentials(self, cases, *, rgb=False, rows='', current=False):
-        if current:
+    def test_reconnect_resume_preserves_historical_remote_editor_access(self):
+        # A reconnecting tab resumes its own session: attached only by its stale
+        # client, it is taken over; detached, it is attached. The desktop embeds
+        # this policy, so a historical v2 installation runs it unchanged, and the
+        # new attachment still carries this connection's credentials to a
+        # pane's historical client. Wire format and delivery do not change.
+        if not Path('/proc/self/environ').exists():
+            self.skipTest('Tab clients are read from /proc')
+        key = '0123456789abcdef'
+        stale = subprocess.Popen(['sleep', '30'], env=dict(self.env, DALFTUI_TAB=key,
+                                                            PATH=os.defpath))
+        self.addCleanup(stale.wait)
+        self.addCleanup(stale.kill)
+        (self.bin / 'tr').symlink_to(shutil.which('tr'))
+        tab = {'tab_key': key, 'reconnect': True}
+        self.env.update(SSH_CONNECTION='10.8.0.2 51000 10.8.0.1 22',
+                        TEST_CLIENT_ROWS=f'$5 {stale.pid}\n')
+        self.assert_session_credentials((('resume-held', 'normal', None),),
+                                        rows=f'$5 1 {key} work\n', script_options=tab,
+                                        expected=['no detach-client', 'no attach-session'])
+        self.env['TEST_CLIENT_ROWS'] = ''
+        self.assert_session_credentials((('resume-detached', 'normal', None),),
+                                        rows=f'$5 0 {key} work\n', script_options=tab,
+                                        expected=['no list-clients', 'no attach-session'],
+                                        installed=True)
+
+    def assert_session_credentials(self, cases, *, rgb=False, rows='', current=False,
+                                   script_options=None, expected=None, installed=False):
+        if installed:
+            pass  # A previous call in this test already installed the remote.
+        elif current:
             installed = self.home / '.config/dalftui'
             installed.parent.mkdir()
             installed.symlink_to(ROOT, target_is_directory=True)
         else:
             self.install_historical(version=2)
-        (self.bin / 'timeout').symlink_to(shutil.which('timeout'))
-        (self.bin / 'awk').symlink_to(shutil.which('awk'))
+        for command in ('timeout', 'awk'):
+            if not (self.bin / command).exists():
+                (self.bin / command).symlink_to(shutil.which(command))
         client = self.directory / 'historical-client.py'
         fixture = Path(__file__).parent / 'fixtures/bridge_protocol_v1.py'
         client.write_text('import importlib.util, os\n'
@@ -278,6 +308,8 @@ class BootstrapCompatibilityTests(unittest.TestCase):
                         # A current installation asks whether the server loaded the hooks.
                         'show-options) printf "on\\n"; exit 0 ;;\n'
                         'list-sessions) printf "%s" "$TEST_SESSION_ROWS"; exit 0 ;;\n'
+                        'list-clients) printf "%s" "${TEST_CLIENT_ROWS:-}"; exit 0 ;;\n'
+                        'detach-client) exit 0 ;;\n'
                         # The session policy reattaches with -d; ops attaches its new session.
                         'attach-session) [ "$2" != -d ] || exec "$SHELL" -l ;;\n'
                         'new-session)\n'
@@ -312,12 +344,15 @@ class BootstrapCompatibilityTests(unittest.TestCase):
                 self.env['TEST_TMUX_COMMANDS'] = str(command_log)
                 # Current connects always label the session for the terminal title.
                 script = remote_bootstrap.session_script(bridge, mode=mode, check=check, rgb=rgb,
-                                                         host_label='alice@historical-host')
+                                                         host_label='alice@historical-host',
+                                                         **(script_options or {}))
                 self.assertNotIn(bridge.token, script)
                 result = self.run_script(script)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 launch.assert_called_once()
                 self.assertEqual(launch.call_args.args[:2], (legacy.FOLDER, 'alice@historical-host'))
+                if expected is not None:
+                    self.assertEqual(command_log.read_text().splitlines()[-len(expected):], expected)
                 if mode in ('normal', 'ops'):
                     commands = command_log.read_text().splitlines()
                     hint = 'yes' if rgb else 'no'

@@ -1,4 +1,5 @@
 """Native Windows SSH console integration and temporary configuration ACLs."""
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import os
@@ -6,11 +7,20 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 
 def ssh_executable():
     native = Path(os.environ.get('SystemRoot', 'C:/Windows')) / 'System32/OpenSSH/ssh.exe'
     return str(native) if native.is_file() else 'ssh'
+
+
+def system_config_path():
+    """The system-wide client configuration that plain ssh.exe reads after the user's."""
+    directory = os.environ.get('ProgramData', '')
+    if not directory or not Path(directory).is_absolute():
+        directory = 'C:/ProgramData'
+    return Path(directory) / 'ssh/ssh_config'
 
 
 def host_cache_path():
@@ -34,6 +44,39 @@ def set_terminal_title(title):
     except OSError:
         # A missing console must not prevent the SSH connection.
         pass
+
+
+def reset_terminal_modes():
+    """Leave the console as it is: escape sequences could print literally here."""
+
+
+@contextmanager
+def key_reader():
+    """Yield read(timeout): one key press, as text, or None when none came in time.
+
+    Keys typed before, such as those meant for a frozen session, are discarded.
+    Raise OSError without an interactive console.
+    """
+    import msvcrt  # pylint: disable=import-error
+    if not sys.stdin.isatty():
+        raise OSError('No console to read keys from.')
+    while msvcrt.kbhit():
+        msvcrt.getwch()
+
+    def read(timeout):
+        deadline = time.monotonic() + max(timeout, 0)
+        while not msvcrt.kbhit():
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
+        key = msvcrt.getwch()
+        if key in ('\x00', '\xe0'):
+            # A function or arrow key: its second half names it; ignore both.
+            msvcrt.getwch()
+            return ''
+        return key
+
+    yield read
 
 
 def secure_ssh_directory(path):

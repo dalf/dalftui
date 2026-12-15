@@ -168,15 +168,11 @@ detached and its [agent alias](#ssh-agent-in-tmux-sessions) goes away, so `git`
 fails at once instead of hanging, and the next connection reattaches without a
 question. The cost is
 that a sleep longer than that always ends the connection; tmux keeps the work
-and only the window is lost. On desktops, `ServerAliveInterval 60` in
-`~/.ssh/config` makes a dead window exit soon after waking instead of staying
-frozen, although it does not help the server notice the sleep. dalftui
-documents these settings but does not change SSH configuration.
+and the SSH window reconnects to it.
 
 With remote tmux, **Ctrl+B, then d** detaches and closes the SSH window (after
 `dssh` typed at a PowerShell prompt, it returns to that prompt) while leaving its
-session running. Connection errors stay visible
-until Enter is pressed. A plain shell has no tmux shortcuts, persistence, or
+session running. A plain shell has no tmux shortcuts, persistence, or
 remote **Ctrl+B, then F3** integration. SSH windows skip the local tmux
 startup and apply the policy directly on the server.
 Installing dalftui locally does not deploy its tmux configuration to remote hosts.
@@ -186,6 +182,49 @@ Plain dragging through tmux history needs mouse mode and selection bindings on
 the remote host. Clipboard copying also needs working OSC 52 support in tmux and
 the desktop terminal. Installing or updating dalftui locally does not update the
 remote host's configuration.
+
+## Sleep and reconnecting
+
+dalftui changes no SSH configuration file. For its own SSH windows it passes
+`-o ServerAliveInterval=15 -o ServerAliveCountMax=3` when your configuration
+leaves these options unset, so a connection that did not survive a laptop sleep
+ends about 45 to 60 seconds after waking (`Timeout, server not responding`,
+status 255) instead of staying frozen. Time asleep never counts as missed
+keepalives, so a connection that survived a short sleep keeps working. Values
+you set, including `ServerAliveInterval 0`, win; each option is checked
+separately, in `~/.ssh/config` and the system file (`/etc/ssh/ssh_config`, or
+`%ProgramData%\ssh\ssh_config` on Windows). The check evaluates the host alias
+without DNS canonicalization, so a value set only in a block for the canonical
+name, `Match canonical` or `Match final` is not seen there. Set
+`DALFTUI_SERVER_ALIVE=off` in the environment to never add them. Keepalives do
+not help the server notice the sleep; see `ClientAliveInterval` above.
+
+When a session that ran for at least ten seconds ends with status 255, its
+connection was lost (or ended with the `~.` escape), and the window reconnects by
+itself after a short countdown: **Enter** reconnects at once and **q** closes
+the window. Failed attempts wait longer each time (5, 10, 20, then 30 seconds);
+after about five minutes the window asks instead. The ten seconds include the
+session's own login, so a login that waits that long and then fails also counts
+as lost; only a reconnected session that lasts three minutes, longer than an
+OpenSSH server waits for a login, starts the waits over. Each attempt starts a new
+editor bridge and, when your configuration leaves `ConnectTimeout` unset, gives
+up on an unreachable host after ten seconds. While a connection freezes, **Enter,
+then `~.`** ends it at once (with your configured `EscapeChar`).
+
+What a reconnect opens depends on the mode. With remote tmux, the window resumes
+its own session without a question when only its earlier, stale client still
+holds it: the launcher gives each window a random key, kept across reconnects,
+that its tmux client carries as `DALFTUI_TAB` and its session records as
+`@dalftui_tab`. The stale client shows which session the window was using, even
+after switching sessions inside tmux; without one, the detached session that
+recorded the key is resumed. When another terminal holds that session, the
+window's clients are in two sessions, or `/proc` cannot tell, the usual choice
+applies. Servers with dalftui's configuration keep the key out
+of panes. Without tmux, a new login shell opens; a saved
+check runs again, and ops mode opens a new ops session.
+
+Any other failure, such as a wrong password, keeps its message visible with
+**Enter** to close or **r, then Enter** to reconnect.
 
 ## SSH agent in tmux sessions
 

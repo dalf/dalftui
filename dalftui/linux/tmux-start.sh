@@ -2,7 +2,19 @@
 # Start or resume tmux so that a session keeps one client: attach with -d, and
 # ask before creating, attaching or taking over whenever the choice is unclear.
 
-unset TMUX TMUX_PANE
+unset TMUX TMUX_PANE DALFTUI_TAB
+
+# The SSH launcher names its desktop tab with dalftui_tab_key, the same across
+# the tab's reconnects. The tmux client carries it in its own environment
+# (installed servers keep it out of panes), and the session it attaches to or
+# creates records it as @dalftui_tab.
+case ${dalftui_tab_key:-} in
+    ''|*[!0-9a-f]*) dalftui_tab_key= ;;
+    *)
+        DALFTUI_TAB=$dalftui_tab_key
+        export DALFTUI_TAB
+        ;;
+esac
 
 if ! command -v tmux >/dev/null 2>&1; then
     printf '%s\n' 'tmux is not installed on this host.' >&2
@@ -13,10 +25,14 @@ fi
 # Without one the session drops an earlier launch's label, so the title is this host.
 tmux_client() {
     if [ -n "${dalftui_host_label:-}" ]; then
-        tmux "$@" \; set-option @dalftui_host "$dalftui_host_label"
+        set -- "$@" \; set-option @dalftui_host "$dalftui_host_label"
     else
-        tmux "$@" \; set-option -u @dalftui_host
+        set -- "$@" \; set-option -u @dalftui_host
     fi
+    if [ -n "$dalftui_tab_key" ]; then
+        set -- "$@" \; set-option @dalftui_tab "$dalftui_tab_key"
+    fi
+    tmux "$@"
 }
 
 # Over SSH, an installed host whose tmux server runs the dalftui hooks, or will
@@ -88,6 +104,88 @@ load_sessions() {
 $session_rows
 EOF
 }
+
+# True when the client process carries this tab's key in its own environment.
+client_has_tab() {
+    case $1 in ''|*[!0-9]*) return 1 ;; esac
+    [ -r "/proc/$1/environ" ] || return 1
+    client_environment=$(tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null) || return 1
+    while IFS= read -r client_entry; do
+        [ "$client_entry" != "DALFTUI_TAB=$dalftui_tab_key" ] || return 0
+    done <<EOF
+$client_environment
+EOF
+    return 1
+}
+
+# $1: session ID. True when it has clients and each is this tab's own, such as
+# the stale client of a connection that died while the laptop slept.
+only_own_clients() {
+    own_count=0
+    own_foreign=
+    while IFS=' ' read -r client_session client_pid client_rest; do
+        [ "$client_session" = "$1" ] || continue
+        own_count=$((own_count + 1))
+        client_has_tab "$client_pid" || own_foreign=1
+    done <<EOF
+$own_client_rows
+EOF
+    [ "$own_count" -gt 0 ] && [ -z "$own_foreign" ]
+}
+
+# On a reconnect, resume this tab's session without a question. The tab's live
+# clients say where it is now, since a client may have switched sessions after
+# its key was recorded; it is taken over only when no other terminal holds it.
+# Without such a client, the session that recorded the key is resumed if
+# detached. A manual attach, another tab, clients of this tab in two sessions,
+# or a /proc that cannot be read leaves the usual choice below.
+resume_own_session() {
+    [ -r "/proc/$$/environ" ] || return 0
+    own_rows=$(tmux list-sessions \
+        -F '#{session_id} #{session_attached} #{?@dalftui_tab,#{@dalftui_tab},-} #{session_name}' \
+        2>/dev/null) || return 0
+    own_client_rows=$(tmux list-clients -F '#{session_id} #{client_pid}' 2>/dev/null) || return 0
+    own_current=
+    while IFS=' ' read -r client_session client_pid client_rest; do
+        [ -n "$client_session" ] && client_has_tab "$client_pid" || continue
+        if [ -z "$own_current" ]; then
+            own_current=$client_session
+        elif [ "$own_current" != "$client_session" ]; then
+            return 0
+        fi
+    done <<EOF
+$own_client_rows
+EOF
+    own_held= own_free= own_free_count=0
+    while IFS=' ' read -r row_id row_attached row_tab row_name; do
+        [ -n "$row_id" ] || continue
+        case $row_name in dalftui-ops-*) continue ;; esac
+        if [ -n "$own_current" ]; then
+            [ "$row_id" = "$own_current" ] || continue
+            # Another tab's key means that tab recorded the session as its own.
+            case $row_tab in "$dalftui_tab_key"|-) ;; *) return 0 ;; esac
+            only_own_clients "$row_id" || return 0
+            own_held=$row_id
+            break
+        fi
+        [ "$row_tab" = "$dalftui_tab_key" ] && [ "$row_attached" = 0 ] || continue
+        own_free=$row_id
+        own_free_count=$((own_free_count + 1))
+    done <<EOF
+$own_rows
+EOF
+    # The client needs the terminal as its input, so it starts outside the loops.
+    if [ -n "$own_held" ]; then
+        take_over_session "$own_held"
+    fi
+    if [ -z "$own_current" ] && [ "$own_free_count" -eq 1 ]; then
+        attach_session "$own_free"
+    fi
+}
+
+if [ -n "$dalftui_tab_key" ] && [ -n "${dalftui_reconnect:-}" ]; then
+    resume_own_session
+fi
 
 load_sessions
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env -S uv run --no-project --python >=3.11
 """Pick an SSH host, using remote tmux and a VS Code bridge when installed."""
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass
 import fnmatch
 import glob
@@ -9,11 +10,15 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from types import MappingProxyType
+from typing import NamedTuple
 
 sys.dont_write_bytecode = True
 from bridge_protocol import SOCKET_ENV, TOKEN_ENV
@@ -28,6 +33,30 @@ HOST_CACHE_VERSION = 1
 CHECKS_CONFIG = Path.home() / '.ssh/dalftui-checks.json'
 
 CHECKOUT_ROOT = Path(__file__).resolve().parent.parent
+
+# Keepalives make ssh notice a dead path (after a laptop sleep, for example) and
+# exit with 255 about 45-60 s after waking, while a path that survived keeps the
+# session. Only options that the configuration leaves unset are added.
+KEEPALIVE_OPTIONS = (('serveraliveinterval', 'ServerAliveInterval', '15'),
+                     ('serveralivecountmax', 'ServerAliveCountMax', '3'))
+KEEPALIVE_ENV = 'DALFTUI_SERVER_ALIVE'
+# A reconnect attempt must not wait minutes for an unreachable host.
+RECONNECT_TIMEOUT_OPTION = ('connecttimeout', 'ConnectTimeout', '10')
+# configured_settings's first pass sets these keys last, to a value that nobody
+# configures. ssh -G printing it back means that no earlier block set the key.
+UNSET_PROBE_VALUE = '987654'
+PROBED_KEYS = ('serveraliveinterval', 'serveralivecountmax', 'connecttimeout', 'escapechar')
+
+# A session that lasted this long proves that the host, login and keys work, so
+# a later 255 (connection lost) reconnects by itself.
+STABLE_SESSION_SECONDS = 10
+# The session's own login counts in its duration, and OpenSSH servers wait up to
+# 120 s (LoginGraceTime) for it, so only a longer reconnected session clears the
+# count of failed attempts; the automatic attempts stay bounded.
+BACKOFF_RESET_SECONDS = 180
+# Seconds before each automatic attempt; about five minutes in all, then ask.
+RECONNECT_DELAYS = (3, 5, 10, 20) + (30,) * 9
+TAB_KEY_BYTES = 8
 
 
 def valid_host(value):
@@ -330,20 +359,47 @@ def connect_selection(selection, transport=None):
     return connect(selection, transport)
 
 
+def include_directive(path):
+    quoted = str(path).replace('\\', '\\\\').replace('"', '\\"')
+    return f'Include "{quoted}"\n'
+
+
+def system_ssh_config():
+    if sys.platform == 'win32':
+        from .windows import ssh as windows_ssh
+        return windows_ssh.system_config_path()
+    return Path('/etc/ssh/ssh_config')
+
+
+class SshSettings(NamedTuple):
+    """What ssh -G resolved for a host: its User (None when unset) and the
+    PROBED_KEYS values that the first pass printed (empty without a probe)."""
+    user: str | None
+    observed: Mapping[str, str] = MappingProxyType({})
+
+
 def configured_login(host):
-    """Let OpenSSH resolve User, with fallback markers to distinguish its local-user default."""
+    return configured_settings(host).user
+
+
+def configured_settings(host):
+    """Let OpenSSH resolve User, with fallback markers to distinguish its local-user default.
+
+    The first pass also returns which connection options the configuration
+    leaves unset, for connect(). It runs without canonicalization, so a value set
+    only in a block that matches the canonical name (or Match canonical/final)
+    is not seen there, and dalftui adds its own default.
+    """
     marker = f'__dalftui_unset_user_{os.getpid()}__'
+    probed = {}
     with tempfile.TemporaryDirectory(prefix='dalftui-ssh-config-') as directory:
         if sys.platform == 'win32':
             from .windows import ssh as windows_ssh
             windows_ssh.secure_ssh_directory(directory)
         wrapper = Path(directory) / 'config'
-        include = ''
-        if SSH_CONFIG.exists():
-            quoted = str(SSH_CONFIG).replace('\\', '\\\\').replace('"', '\\"')
-            include = f'Include "{quoted}"\n'
+        include = include_directive(SSH_CONFIG) if SSH_CONFIG.exists() else ''
 
-        def resolve(content, *options):
+        def resolve(content, *options, probe=False):
             wrapper.write_text(content, encoding='utf-8')
             # OpenSSH prints UTF-8 whatever the locale code page.
             result = subprocess.run([ssh_executable(), '-G', *options, '-F', str(wrapper), '--', host],
@@ -351,24 +407,51 @@ def configured_login(host):
                                     timeout=10)
             if result.returncode:
                 raise RuntimeError(result.stderr.strip() or 'Could not read SSH configuration')
-            return next((line.split(None, 1)[1] for line in result.stdout.splitlines()
-                         if line.startswith('user ')), marker)
+            values = {}
+            for line in result.stdout.splitlines():
+                key, _, value = line.partition(' ')
+                values.setdefault(key, value)
+            if probe:
+                probed.clear()
+                probed.update((key, values[key]) for key in PROBED_KEYS if key in values)
+            return values.get('user', marker)
 
         # OpenSSH keeps the first User it obtains. The first pass, without DNS, decides
         # most hosts; the marker claims User when no block on that pass set it.
-        user = resolve(include + f'Host *\n    User {marker}\n', '-o', 'CanonicalizeHostname=no')
+        first = include + f'Host *\n    User {marker}\n'
+        # -F skips the system configuration, which plain ssh reads after the user's.
+        # It is included only after the User marker, so it never decides User here,
+        # as before, but its connection options count as configured. The probe
+        # values come last: one printed back means that the key is unset.
+        probe = ('Host *\n' + ''.join(f'    {name} {UNSET_PROBE_VALUE}\n' for _, name, _ in
+                                      (*KEEPALIVE_OPTIONS, RECONNECT_TIMEOUT_OPTION)))
+        system = system_ssh_config()
+        # Like ssh, skip a system file that cannot be checked, such as behind a
+        # directory this user cannot traverse; os.path.isfile never raises.
+        system = include_directive(system) if os.path.isfile(system) else ''
+        try:
+            user = resolve(first + system + probe, '-o', 'CanonicalizeHostname=no', probe=True)
+        except RuntimeError:
+            if not system:
+                raise
+            # Read with -F, the system file is checked as a user file; never let
+            # that, rather than the user's configuration, prevent connecting.
+            user = resolve(first + probe, '-o', 'CanonicalizeHostname=no', probe=True)
+
+        def settings(user):
+            return SshSettings(None if user == marker else user, MappingProxyType(dict(probed)))
+
         if user != marker or not include:
-            return None if user == marker else user
+            return settings(user)
         # Canonicalization or a user's Match final re-parses the configuration, and
         # blocks matching the canonical name can set User then. Match canonical applies
         # only on such a pass; Match final would request one that ssh itself skips.
         # Placed first, the marker claims any such pass; without one, User is unset.
         if resolve(f'Match canonical\n    User {marker}\nMatch all\n' + include) != marker:
-            return None
+            return settings(marker)
         # Placed last, it claims User only when no block on that pass set it, so a
         # configured name equal to ssh's local-account default is still recognized.
-        user = resolve(include + f'Match canonical\n    User {marker}\n')
-        return None if user == marker else user
+        return settings(resolve(include + f'Match canonical\n    User {marker}\n'))
 
 
 def ssh_base(host, login=None):
@@ -382,12 +465,13 @@ def ssh_base(host, login=None):
     return args
 
 
-def prepare_editor_credentials(host, login, bridge, env, *, check_installation=False):
+def prepare_editor_credentials(host, login, bridge, env, *, check_installation=False,
+                               ssh_options=()):
     """Prepare private credentials, or return False when integration is absent."""
     script = remote_bootstrap.prepare_credentials_script(
         bridge, check_installation=check_installation)
     result = subprocess.run([*ssh_base(host, login), '-T', '-o', 'ClearAllForwardings=yes',
-                             '--', host, 'sh -c ' + shlex.quote(script)],
+                             *ssh_options, '--', host, 'sh -c ' + shlex.quote(script)],
                             input=(bridge.token + '\n').encode('ascii'), env=env)
     if check_installation and result.returncode == 3:
         return False
@@ -424,17 +508,216 @@ def terminal_supports_rgb(env):
 
 
 def ssh_command(host, login=None, bridge=None, *, mode='normal', check=None, rgb=False,
-                host_label=None):
-    args = [*ssh_base(host, login), '-t']
+                host_label=None, tab_key=None, reconnect=False, ssh_options=()):
+    args = [*ssh_base(host, login), '-t', *ssh_options]
     if bridge:
         # Keep the forwarding and its local bridge owned by this SSH window.
         if sys.platform != 'win32':
             args += ['-S', 'none']
         # Both transports must refuse an occupied or disallowed forward.
         args += ['-R', bridge.forward_spec, '-o', 'ExitOnForwardFailure=yes']
+    tab = {}
+    if tab_key:
+        tab['tab_key'] = tab_key
+        if reconnect:
+            tab['reconnect'] = True
     return [*args, '--', host,
             'sh -c ' + shlex.quote(remote_bootstrap.session_script(
-                bridge, mode=mode, check=check, rgb=rgb, host_label=host_label))]
+                bridge, mode=mode, check=check, rgb=rgb, host_label=host_label, **tab))]
+
+
+def unset_options(observed, options):
+    """-o arguments for options that configured_settings saw unset."""
+    args = []
+    for key, name, value in options:
+        if observed.get(key) == UNSET_PROBE_VALUE:
+            args += ['-o', f'{name}={value}']
+    return args
+
+
+def keepalive_options(observed, env):
+    if env.get(KEEPALIVE_ENV, '').strip().lower() == 'off':
+        return []
+    return unset_options(observed, KEEPALIVE_OPTIONS)
+
+
+def escape_sequence(observed):
+    """How to type ssh's escape for ending a session, or None without one."""
+    value = observed.get('escapechar', '~')
+    if len(value) == 1 and value.isprintable() and not value.isspace():
+        return value + '.'
+    control = re.fullmatch(r'\\?\^([@-_a-z])', value)
+    return f'Ctrl+{control[1].upper()}, then .' if control else None
+
+
+def local_terminal():
+    if sys.platform == 'win32':
+        from .windows import ssh as terminal
+    else:
+        from .linux import ssh_picker as terminal
+    return terminal
+
+
+def stdin_is_terminal():
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def reconnect_notice(host, mode, check):
+    """What a reconnect opens, without promising more than the mode can keep."""
+    if mode == 'plain':
+        return f'Reconnecting opens a new shell on {host}.'
+    if mode == 'check':
+        return f'Reconnecting reruns the {check.name} check, then opens a new shell.'
+    if mode == 'ops':
+        return f'Reconnecting opens a new ops session on {host}.'
+    return f'If {host} runs tmux, the session is resumed; otherwise a new shell opens.'
+
+
+def countdown(terminal, delay):
+    """Wait delay seconds for a reconnect; return False when the user closes instead."""
+    try:
+        with terminal.key_reader() as read_key:
+            deadline = time.monotonic() + delay
+            while (remaining := deadline - time.monotonic()) > 0:
+                seconds = int(remaining) + (remaining % 1 > 0)
+                print(f'\rReconnecting in {seconds} s \N{EM DASH} Enter: now, q: close ',
+                      end='', flush=True)
+                # Wake up when the displayed number changes.
+                key = read_key(remaining - seconds + 1)
+                if key in ('\r', '\n', '\r\n'):
+                    break
+                if key in ('q', 'Q', '\x03', '\x04'):
+                    print()
+                    return False
+    except KeyboardInterrupt:
+        print()
+        return False
+    print()
+    return True
+
+
+def ask_to_reconnect(host, status):
+    print(f'\nSSH to {host} ended with status {status}.')
+    try:
+        answer = input('Press Enter to close, or r then Enter to reconnect: ')
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() == 'r'
+
+
+class Connection:
+    """One tab's SSH connection; each attempt has its own editor bridge."""
+    def __init__(self, host, login, env, transport, options, observed, terminal):
+        self.host, self.login, self.env, self.transport = host, login, env, transport
+        self.options, self.terminal = options, terminal
+        self.destination = f'{login}@{host}' if login else host
+        self.keepalive = keepalive_options(observed, env)
+        self.connect_timeout = unset_options(observed, (RECONNECT_TIMEOUT_OPTION,))
+        self.escape = escape_sequence(observed)
+        # Names this tab's tmux client on the server, across reconnects.
+        self.tab_key = secrets.token_hex(TAB_KEY_BYTES)
+        self.ended = None
+
+    def attempt(self, reconnect):
+        """Return the session's status and duration; raise when setup fails."""
+        host, login, env = self.host, self.login, self.env
+        timeout = self.connect_timeout if reconnect else []
+        command = dict(self.options, tab_key=self.tab_key)
+        if reconnect:
+            command['reconnect'] = True
+        if self.keepalive or timeout:
+            command['ssh_options'] = self.keepalive + timeout
+        prepare = {'ssh_options': timeout} if timeout else {}
+        bridge = EditorBridge(self.destination, env, self.transport)
+        prepared = None
+        self.ended = None
+        try:
+            prepared = prepare_editor_credentials(host, login, bridge, env, check_installation=True,
+                                                  **prepare)
+            started = time.monotonic()
+            if prepared:
+                with bridge:
+                    status = subprocess.run(ssh_command(host, login, bridge, **command), env=env).returncode
+            else:
+                status = subprocess.run(ssh_command(host, login, **command), env=env).returncode
+            # Kept for a Ctrl+C that interrupts the cleanup below.
+            self.ended = status, time.monotonic() - started
+            return self.ended
+        finally:
+            # Stop accepting/launching before any potentially slow cleanup SSH.
+            if prepared is not False:
+                cleanup_editor_bridge(host, login, bridge, env)
+
+    def run(self):
+        reconnect = established = False
+        failures = 0
+        while True:
+            if reconnect:
+                # The dead session's tmux may have left its own title.
+                self.terminal.set_terminal_title(self.options['host_label'])
+                print(f'Reconnecting to {self.host} …', flush=True)
+            else:
+                print(f'Connecting to {self.host} …', flush=True)
+            lost = stable = False
+            lasted = 0
+            try:
+                status, lasted = self.attempt(reconnect)
+                stable = lasted >= STABLE_SESSION_SECONDS
+                lost = status == 255
+            except KeyboardInterrupt:
+                if self.ended:
+                    # The session had ended; Ctrl+C stopped only the cleanup SSH,
+                    # which waits on a lost network, so the session's end decides.
+                    status, lasted = self.ended
+                    stable = lasted >= STABLE_SESSION_SECONDS
+                    lost = status == 255
+                elif not reconnect:
+                    return 130
+                else:
+                    # Cancelled while a reconnect asked for a password, for example.
+                    status = 130
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                print(error, file=sys.stderr)
+                status, lost = 1, True
+            except (EOFError, ValueError) as error:
+                print(error, file=sys.stderr)
+                status = 1
+            if status == 0:
+                return 0
+            if status == 255:
+                # A dead remote tmux cannot restore the terminal modes it changed.
+                self.terminal.reset_terminal_modes()
+            if stable:
+                established = True
+            if stable and (not reconnect or lasted >= BACKOFF_RESET_SECONDS):
+                failures = 0
+            elif reconnect and lost:
+                failures += 1
+            if stable and lost:
+                print(f'\nConnection to {self.host} lost.')
+                if self.escape:
+                    print(f'Tip: when a session freezes, press Enter, then {self.escape} to end it at once.')
+            if lost and established and stdin_is_terminal() and failures < len(RECONNECT_DELAYS):
+                if not stable:
+                    print(f'\nCould not reconnect to {self.host}.')
+                else:
+                    print(reconnect_notice(self.host, self.options.get('mode', 'normal'),
+                                          self.options.get('check')))
+                    if self.escape:
+                        print(f'Ending a session with {self.escape} also reconnects; '
+                              'press q here to close the window.')
+                if not countdown(self.terminal, RECONNECT_DELAYS[failures]):
+                    return status
+            else:
+                if lost and established and failures >= len(RECONNECT_DELAYS):
+                    print(f'\nStopped reconnecting to {self.host} after {failures} attempts.')
+                if not ask_to_reconnect(self.host, status):
+                    return status
+                failures = 0
+            reconnect = True
 
 
 def connect(host, transport=None, *, mode='normal', check=None):
@@ -455,7 +738,7 @@ def connect(host, transport=None, *, mode='normal', check=None):
                 raise ValueError(f'No saved check {check!r} is configured for {host}')
             options['check'] = selected
         login = None
-        user = configured_login(host)
+        user, observed = configured_settings(host)
         if user is None:
             while not login:
                 value = input(f'SSH login for {host}: ').strip()
@@ -463,40 +746,21 @@ def connect(host, transport=None, *, mode='normal', check=None):
                     login = value
                 else:
                     print('Enter a username, such as alice.')
-        if sys.platform == 'win32':
-            from .windows import ssh as terminal
-        else:
-            from .linux import ssh_picker as terminal
+        terminal = local_terminal()
         options['host_label'] = f'{login or user}@{host.rsplit("@", 1)[-1]}'
         terminal.set_terminal_title(options['host_label'])
-        print(f'Connecting to {host} …', flush=True)
-        destination = f'{login}@{host}' if login else host
-        bridge = EditorBridge(destination, env, transport)
-        status = 1
-        prepared = None
-        try:
-            prepared = prepare_editor_credentials(host, login, bridge, env, check_installation=True)
-            if prepared:
-                with bridge:
-                    status = subprocess.run(ssh_command(host, login, bridge, **options), env=env).returncode
-            else:
-                status = subprocess.run(ssh_command(host, login, **options), env=env).returncode
-        finally:
-            # Stop accepting/launching before any potentially slow cleanup SSH.
-            if prepared is not False:
-                cleanup_editor_bridge(host, login, bridge, env)
+        connection = Connection(host, login, env, transport, options, observed, terminal)
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, subprocess.TimeoutExpired, EOFError, ValueError) as error:
         print(error, file=sys.stderr)
-        status = 1
-    if status:
-        print(f'\nSSH to {host} ended with status {status}.')
+        print(f'\nSSH to {host} ended with status 1.')
         try:
             input('Press Enter to close this window.')
         except (EOFError, KeyboardInterrupt):
             pass
-    return status
+        return 1
+    return connection.run()
 
 
 def main():

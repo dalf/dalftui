@@ -5,6 +5,7 @@ and this checkout's canonical tmux policy. SSH execution and the local editor
 bridge lifecycle belong to dalftui.ssh.
 """
 from pathlib import Path
+import re
 import shlex
 
 from bridge_protocol import SOCKET_ENV, SUPPORTED_PROTOCOL_VERSIONS, TOKEN_BYTES, TOKEN_ENV
@@ -82,16 +83,22 @@ def cleanup_script(bridge):
     return _editor_resources(bridge) + '\ncleanup_editor_resources\n'
 
 
-def session_script(bridge=None, *, mode='normal', check=None, rgb=False, host_label=None):
+def session_script(bridge=None, *, mode='normal', check=None, rgb=False, host_label=None,
+                   tab_key=None, reconnect=False):
     """Consume credentials and run the embedded policy in the same shell.
 
     Keep its exit/signal traps active through the policy and silent login-shell
     fallback. A remote host with tmux does not need a dalftui checkout.
+    tab_key names the desktop tab across its reconnects; with reconnect, the
+    tmux policy resumes that tab's own session when only its stale client
+    still holds it.
     """
     if mode not in ('normal', 'plain', 'check', 'ops'):
         raise ValueError(f'Unknown SSH session mode: {mode}')
     if mode == 'check' and check is None:
         raise ValueError('A saved check is required')
+    if tab_key is not None and not re.fullmatch(r'[0-9a-f]{8,64}', tab_key):
+        raise ValueError('Invalid tab key')
     editor_setup = ''
     if bridge:
         editor_setup = _editor_resources(bridge) + """
@@ -126,6 +133,10 @@ editor_file_valid "$editor_token" || editor_credentials_error
     # by version; such a label is skipped and the title shows the remote host name.
     if host_label and not host_label.endswith(';'):
         policy = f'dalftui_host_label={shlex.quote(host_label)}\n' + policy
+    # Ops mode always opens a new ops session, so only the session policy uses the tab.
+    if tab_key and mode == 'normal':
+        policy = (f'dalftui_tab_key={tab_key}\n' + ('dalftui_reconnect=1\n' if reconnect else '')
+                  + policy)
     tmux_features = """# The hint belongs to this attachment, even when other clients share the server.
 # Older remote tmux versions without -T still run the ordinary session policy.
 if tmux -T RGB -V >/dev/null 2>&1; then

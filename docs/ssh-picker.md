@@ -62,7 +62,9 @@ used when connecting; if `User` is unset, dalftui still asks for a login rather
 than accepting OpenSSH's local-user default shown in the details. Details and
 saved checks are loaded on demand, keeping host-list caching unchanged.
 
-Remote tmux and the session policy are described in [tmux.md](tmux.md#session-policy).
+Remote tmux and the session policy are described in [tmux.md](tmux.md#session-policy). An SSH
+window whose connection was lost, after a laptop sleep for example, reconnects by
+itself; see [Sleep and reconnecting](tmux.md#sleep-and-reconnecting).
 
 ## Grid, filtering and cache
 
