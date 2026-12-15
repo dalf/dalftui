@@ -5,3 +5,5 @@ check-hidden = true
 skip = .git,.agents,.aws,.codex,.backups,.venv,__pycache__,*.py[cod],
     .pytest_cache,.mypy_cache,.ruff_cache,.coverage,.coverage.*,htmlcov,
     vendor,./tests/fixtures,*.swp,*.swo,*~
+# PENDIN is a termios flag, not a misspelling of "pending".
+ignore-words-list = pendin

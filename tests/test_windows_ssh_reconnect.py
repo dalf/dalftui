@@ -448,7 +448,10 @@ class PosixKeyReaderTests(unittest.TestCase):
                 self.assertEqual(read(1), 'q')
                 os.write(master, b'\x1b[A')
                 self.assertEqual(read(1), '\x1b[A')
-        self.assertEqual(termios.tcgetattr(slave), before)
+        # macOS's kernel sets PENDIN itself when canonical mode returns.
+        after = termios.tcgetattr(slave)
+        after[3] &= ~getattr(termios, 'PENDIN', 0)
+        self.assertEqual(after, before)
 
     def test_without_a_terminal_it_refuses(self):
         with patch.object(linux_ssh.sys, 'stdin', io.StringIO()):
