@@ -783,6 +783,9 @@ def main():
                         help='macOS: the tmux client terminal type; iTerm2 opens iTerm2, otherwise Terminal.app')
     parser.add_argument('--client-pid', type=int,
                         help='Linux: the tmux client process, whose kitty window gets the new tab')
+    parser.add_argument('--kitty-window-from-env', action='store_true',
+                        help='Linux: open the new tab next to the kitty window named by this '
+                             "process's own environment (kitty's Ctrl+B F2 overlay in SSH tabs)")
     args = parser.parse_args()
     if sys.version_info < (3, 11):
         parser.error('Python 3.11 or newer is required.')
@@ -790,6 +793,8 @@ def main():
         parser.error('--refresh-hosts cannot be used with --connect')
     if (args.plain or args.ops or args.check is not None) and not args.connect:
         parser.error('--plain, --ops and --check require --connect HOST')
+    if args.kitty_window_from_env and args.client_pid is not None:
+        parser.error('--kitty-window-from-env cannot be used with --client-pid')
     refresh_options = {'refresh': True} if args.refresh_hosts else {}
     if args.connect:
         selection = args.connect
@@ -808,10 +813,17 @@ def main():
             return 130
         except (OSError, RuntimeError, UnicodeError) as error:
             print(f'Could not choose an SSH host: {error}', file=sys.stderr)
+            if sys.platform != 'win32':
+                # kitty closes a Ctrl+Shift+F2 tab when --pick exits; Windows Terminal
+                # keeps a tab whose program failed.
+                try:
+                    input('Press Enter to close this window.')
+                except (EOFError, KeyboardInterrupt):
+                    pass
             return 1
     from .linux import ssh_picker
     return ssh_picker.run_picker(parser, **refresh_options, terminal_type=args.terminal_type,
-                                 client_pid=args.client_pid)
+                                 client_pid=args.client_pid, own_window=args.kitty_window_from_env)
 
 
 if __name__ == '__main__':

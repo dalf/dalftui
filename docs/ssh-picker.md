@@ -21,7 +21,11 @@ In the picker, type to filter, use the arrows to select, and press **Enter** to
 connect. **Esc** cancels. On Linux, **Ctrl+B, then F2** opens the picker and Enter
 opens a new tab in the kitty window where you pressed the key, through kitty's
 remote control socket; kitty processes started before `./install` have no socket
-and show an error. On macOS, **Ctrl+B, then h** opens the picker and Enter
+and show an error. An SSH tab runs no local tmux, so kitty itself takes **Ctrl+B,
+then F2** there and shows the picker over the tab; **Ctrl+B** with any other key still
+reaches the remote tmux. kitty holds that **Ctrl+B** until the next key, then sends both
+to the tab active at that moment. **Ctrl+Shift+F2** opens a new kitty tab with the picker from
+any tab, and the chosen host connects in that tab. On macOS, **Ctrl+B, then h** opens the picker and Enter
 opens a Terminal.app window, or iTerm2 from an iTerm2 client; iTerm2 asks once to
 confirm running the file and may open a tab. OpenSSH resolves tags, so wildcard, `Match`, and included
 settings apply. Wildcard rules are not individual hosts. You can type a full

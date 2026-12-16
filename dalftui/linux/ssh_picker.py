@@ -161,7 +161,7 @@ def open_mac_window(command, app):
         raise RuntimeError(result.stderr.strip() or f'Could not open {app}')
 
 
-def open_window(host, terminal_type='', client_pid=None):
+def open_window(host, terminal_type='', client_pid=None, own_window=False):
     from .. import ssh
     from ..host_picker import HostAction
 
@@ -175,15 +175,22 @@ def open_window(host, terminal_type='', client_pid=None):
         open_mac_window(command, 'iTerm' if terminal_type.startswith('iTerm2') else 'Terminal')
         return
 
-    # This popup's environment belongs to the kitty that started the tmux server;
-    # the tmux client's names the kitty window where the key was pressed.
-    from .tmux_editor import client_environment
-    client = client_environment(client_pid) if client_pid else {}
+    if own_window:
+        # kitty started this picker in an overlay of an SSH tab and set KITTY_* for the
+        # overlay, so the new tab opens in the same kitty window. kitty keeps a TMUX
+        # inherited from where kitty itself started; it does not make KITTY_* stale.
+        client = os.environ
+    else:
+        # This popup's environment belongs to the kitty that started the tmux server;
+        # the tmux client's names the kitty window where the key was pressed.
+        from .tmux_editor import client_environment
+        client = client_environment(client_pid) if client_pid else {}
     socket, window = client.get('KITTY_LISTEN_ON'), client.get('KITTY_WINDOW_ID')
     # Other terminals started from kitty inherit KITTY_* but replace TERM.
     if not socket or not window or client.get('TERM') != 'xterm-kitty':
         raise RuntimeError('Open the picker in a kitty window started after ./install; '
-                           'this tmux client has no kitty remote control socket')
+                           f'this {"window" if own_window else "tmux client"} has no kitty '
+                           'remote control socket')
     kitten = shutil.which('kitten')
     if not kitten:
         raise RuntimeError('kitten was not found in PATH')
@@ -195,7 +202,7 @@ def open_window(host, terminal_type='', client_pid=None):
         raise RuntimeError(result.stderr.strip() or 'Could not open a kitty tab')
 
 
-def run_picker(parser, *, refresh=False, terminal_type='', client_pid=None):
+def run_picker(parser, *, refresh=False, terminal_type='', client_pid=None, own_window=False):
     from .. import ssh
 
     if curses is None:
@@ -204,7 +211,7 @@ def run_picker(parser, *, refresh=False, terminal_type='', client_pid=None):
         hosts = ssh.target_hosts(refresh=True) if refresh else ssh.target_hosts()
         host = curses.wrapper(pick, hosts)
         if host:
-            open_window(host, terminal_type, client_pid)
+            open_window(host, terminal_type, client_pid, own_window)
     except (OSError, RuntimeError, curses.error) as error:
         print(f'Could not open SSH window: {error}', file=sys.stderr)
         try:
