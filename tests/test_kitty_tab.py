@@ -1,4 +1,4 @@
-"""Open picked SSH hosts in a new tab of the kitty window where Ctrl+B F2 was pressed."""
+"""Open the SSH picker, or a picked host, in a new tab of the kitty window where the key was pressed."""
 import json
 import os
 from pathlib import Path
@@ -68,39 +68,45 @@ class KittyTabTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'kitten was not found in PATH'):
                 ssh_picker.open_window('prod', client_pid=pid)
 
-    def own_window(self, env):
-        """Run open_window as kitty's SSH-tab overlay would, with env as its own environment."""
-        plain = {name: value for name, value in os.environ.items()
-                 if not name.startswith('KITTY_') and name != 'TMUX'}
-        with patch.dict(os.environ, {**plain, **env}, clear=True):
-            ssh_picker.open_window('prod', own_window=True)
-        return json.loads(self.record.read_text())
+    def test_a_new_tab_picks_in_the_clients_kitty_window(self):
+        pid = self.client(dict(os.environ, **KITTY))
+        for refresh, extra in ((False, []), (True, ['--refresh-hosts'])):
+            with self.subTest(refresh=refresh):
+                ssh_picker.open_picker_tab(pid, refresh=refresh)
+                self.assertEqual(json.loads(self.record.read_text()),
+                                 ['@', '--to', KITTY['KITTY_LISTEN_ON'], 'launch', '--type=tab',
+                                  '--match', 'window_id:7', '--', *picker_command(), *extra])
 
-    def test_an_overlay_opens_the_tab_next_to_its_own_kitty_window(self):
-        self.assertEqual(self.own_window(KITTY),
-                         ['@', '--to', KITTY['KITTY_LISTEN_ON'], 'launch', '--type=tab',
-                          '--match', 'window_id:7', '--', *connect_command('prod')])
-
-    def test_an_overlay_uses_its_own_window_even_when_kitty_inherited_tmux(self):
-        self.assertIn('window_id:7', self.own_window({**KITTY, 'TMUX': '/tmp/tmux-1000/default,1,0'}))
-
-    def test_an_overlay_without_kitty_gets_an_error(self):
-        for env, expected in (({}, 'this window has no kitty remote control socket'),
-                              ({**KITTY, 'TERM': 'xterm-256color'}, 'this window has no kitty')):
-            with self.subTest(env=env), self.assertRaisesRegex(RuntimeError, expected):
-                self.own_window(env)
-        self.assertFalse(self.record.exists())
-
-    def test_the_overlay_flag_excludes_a_tmux_client(self):
+    def test_new_tab_errors_show_on_the_pressing_tmux_client(self):
         from dalftui import ssh  # pylint: disable=import-outside-toplevel
-        with (patch.object(sys, 'argv', ['ssh_picker.py', '--kitty-window-from-env', '--client-pid', '1']),
-              patch('sys.stderr'), self.assertRaises(SystemExit) as raised):
-            ssh.main()
-        self.assertEqual(raised.exception.code, 2)
-        with (patch.object(sys, 'argv', ['ssh_picker.py', '--kitty-window-from-env']),
-              patch.object(ssh_picker, 'run_picker', return_value=0) as picker):
+        from dalftui.linux import tmux_editor  # pylint: disable=import-outside-toplevel
+        plain = {name: value for name, value in os.environ.items() if not name.startswith('KITTY_')}
+        pid = self.client(plain)
+        with (patch.object(sys, 'argv', ['ssh_picker.py', '--new-tab', '--client-pid', str(pid),
+                                         '--client-tty', '/dev/pts/9']),
+              patch('sys.stderr') as stderr, patch.object(tmux_editor, 'notify_error') as notify):
+            # Output or a failure status would put the pressing pane in view mode.
             self.assertEqual(ssh.main(), 0)
-        self.assertEqual(picker.call_args.kwargs['own_window'], True)
+        stderr.write.assert_not_called()
+        message, tty = notify.call_args.args
+        self.assertRegex(message, '^SSH picker: .*no kitty remote control socket')
+        self.assertEqual(tty, '/dev/pts/9')
+        self.assertFalse(self.record.exists())
+        with (patch.object(sys, 'argv', ['ssh_picker.py', '--new-tab', '--client-pid', str(pid)]),
+              patch('sys.stderr') as stderr, patch.object(tmux_editor, 'notify_error') as notify):
+            self.assertEqual(ssh.main(), 1)  # Run by hand: report on stderr.
+        notify.assert_not_called()
+        self.assertIn('no kitty remote control socket', ''.join(c.args[0] for c in stderr.write.call_args_list))
+
+    def test_new_tab_needs_linux_and_a_tmux_client(self):
+        from dalftui import ssh  # pylint: disable=import-outside-toplevel
+        for platform, argv in (('linux', ['--new-tab']), ('darwin', ['--new-tab', '--client-pid', '1']),
+                               ('linux', ['--new-tab', '--pick', '--client-pid', '1'])):
+            with (self.subTest(platform=platform, argv=argv), patch.object(sys, 'platform', platform),
+                  patch.object(sys, 'argv', ['ssh_picker.py', *argv]),
+                  patch('sys.stderr'), self.assertRaises(SystemExit) as raised):
+                ssh.main()
+            self.assertEqual(raised.exception.code, 2)
 
     def test_a_failed_pick_waits_so_kitty_keeps_the_tab(self):
         from dalftui import ssh  # pylint: disable=import-outside-toplevel
@@ -110,12 +116,31 @@ class KittyTabTests(unittest.TestCase):
                   patch.object(ssh, 'pick_host', side_effect=RuntimeError('bad config')),
                   patch('sys.stderr'), patch('builtins.input', return_value='') as wait):
                 self.assertEqual(ssh.main(), 1)
+            # kitty closes the tab when --pick exits; Windows Terminal keeps a failed one.
             self.assertEqual(wait.called, waits)
+
+    def test_a_picker_tab_is_titled_until_a_host_connects(self):
+        from dalftui import ssh  # pylint: disable=import-outside-toplevel
+        terminal = unittest.mock.Mock(isatty=lambda: True)
+        with (patch.object(sys, 'platform', 'linux'), patch.object(sys, 'stdin', terminal),
+              patch.object(sys, 'stdout', terminal), patch.object(ssh, 'target_hosts', return_value=['prod']),
+              patch.object(ssh_picker.curses, 'wrapper', return_value=None),
+              patch.object(ssh_picker, 'set_terminal_title') as title):
+            self.assertIsNone(ssh.pick_host())
+            title.assert_called_once_with('SSH hosts')
+            with (patch.object(ssh_picker.curses, 'wrapper', side_effect=ssh_picker.curses.error('setupterm')),
+                  self.assertRaisesRegex(RuntimeError, 'could not show the picker: setupterm')):
+                ssh.pick_host()  # main reports RuntimeError and waits for Enter.
 
 
 def connect_command(host):
     from dalftui import ssh  # pylint: disable=import-outside-toplevel
     return [sys.executable, str(ssh.CHECKOUT_ROOT / 'bin/ssh_picker.py'), '--connect', host]
+
+
+def picker_command():
+    from dalftui import ssh  # pylint: disable=import-outside-toplevel
+    return [sys.executable, str(ssh.CHECKOUT_ROOT / 'bin/ssh_picker.py'), '--pick']
 
 
 def kitty_maps():
@@ -139,7 +164,7 @@ def matches(expression, argv):
 
 
 class KittyPickerMapTests(unittest.TestCase):
-    """kitty takes Ctrl+B F2 only in tabs without local tmux, and Ctrl+Shift+F2 everywhere."""
+    """kitty opens a picker tab on Ctrl+B F2 in tabs without local tmux, and on Ctrl+Shift+F2 everywhere."""
 
     def run_map(self, arguments):
         """Run a map's sh -c command with a stand-in uv; return the argv uv received."""
@@ -161,21 +186,20 @@ class KittyPickerMapTests(unittest.TestCase):
                 self.assertEqual(argv[4], str(expected / 'dalftui/bin/ssh_picker.py'))
         return ['uv', *argv]
 
-    def test_ctrl_b_f2_shows_the_picker_over_ssh_and_picker_tabs_only(self):
+    def test_ctrl_b_f2_opens_a_picker_tab_from_ssh_and_picker_tabs_only(self):
         options, arguments = kitty_maps()['ctrl+b>f2']
         # --when-focus-on is kitty 0.32; other map options, such as --timeout (0.46), would
         # make the kitty 0.41 that ./install accepts drop the whole map.
         self.assertEqual(len(options), 2)
         self.assertEqual(options[0], '--when-focus-on')
         expression = options[1]
-        self.assertEqual(arguments[:3], ['--type=overlay', '--title', 'SSH hosts'])
-        overlay = self.run_map(arguments[3:])
-        self.assertEqual(overlay[-1], '--kitty-window-from-env')
-        picker = self.run_map(kitty_maps()['ctrl+shift+f2'][1][1:])
+        self.assertEqual(arguments, kitty_maps()['ctrl+shift+f2'][1])
+        picker = self.run_map(arguments[1:])
         for argv, expected in ((connect_command('prod'), True),
                                ([*connect_command('prod'), '--plain'], True),
+                               (picker_command(), True),
                                (picker, True),
-                               (overlay, False),
+                               (['uv', 'run', 'x/bin/ssh_picker.py', '--new-tab'], False),
                                (['tmux', 'new-session', '-A'], False),
                                (['sh', '-c', 'exec sh ~/.config/dalftui/bin/tmux-start.sh'], False)):
             with self.subTest(argv=argv):
@@ -207,7 +231,7 @@ class KittyPickerMapTests(unittest.TestCase):
             'expression = next(e for e in found if e)\n'
             'print(json.dumps([found[expression], sorted(search(expression, ("cmdline",), set(windows), get))]))\n')
         argvs = [connect_command('prod'), ['uv', 'run', 'x/bin/ssh_picker.py', '--pick'],
-                 ['uv', 'run', 'x/bin/ssh_picker.py', '--kitty-window-from-env'], ['tmux']]
+                 ['uv', 'run', 'x/bin/ssh_picker.py', '--new-tab'], ['tmux']]
         script = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='dalftui-kitty-'))) / 'check.py'
         script.write_text(program, encoding='utf-8')
         result = subprocess.run(['kitty', '+launch', str(script), str(ROOT / 'config/kitty.conf'),
@@ -220,16 +244,19 @@ class KittyPickerMapTests(unittest.TestCase):
 class KittyPickerKeyTests(install_tests.TmuxFixture):
     profile = 'desktop'
 
-    def test_prefix_f2_passes_the_pressing_clients_pid_to_the_picker(self):
+    def test_prefix_f2_asks_for_a_picker_tab_in_the_pressing_clients_window(self):
         import pty  # pylint: disable=import-outside-toplevel
+        # The binding runs this stand-in for uv, first on the tmux server's PATH.
+        record, binary = self.directory / 'picker.json', self.directory / 'fake-bin'
+        binary.mkdir()
+        # Tab labels also run through uv; only the picker call is recorded.
+        (binary / 'uv').write_text(f'#!{sys.executable}\nimport json, sys\n'
+                                   'if any(a.endswith("ssh_picker.py") for a in sys.argv):\n'
+                                   f'    open({str(record)!r}, "w").write(json.dumps(sys.argv[1:]))\n')
+        (binary / 'uv').chmod(0o755)
+        self.env['PATH'] = f'{binary}{os.pathsep}{self.env["PATH"]}'
         self.start()
         self.do_reload()
-        record, recorder = self.directory / 'picker.json', self.directory / 'record.py'
-        recorder.write_text('import json, os, sys\n'
-                            'open(sys.argv[1], "w").write(json.dumps([os.getcwd(), *sys.argv[2:]]))\n')
-        # The popup runs this instead of uv and the picker.
-        self.tmux('set-environment', '-gh', 'DALFTUI_PYTHON',
-                  shlex.join([sys.executable, str(recorder), str(record)]))
         pid, client = pty.fork()
         if not pid:
             os.execvpe('tmux', [*self.command, 'attach', '-t', 'verify'],
@@ -246,8 +273,12 @@ class KittyPickerKeyTests(install_tests.TmuxFixture):
         answer(2)
         answer(0.3, b'\x02')
         answer(10, b'\x1bOQ')  # F2
-        self.assertEqual(json.loads(record.read_text()),
-                         [str(self.repo), 'bin/ssh_picker.py', '--client-pid', str(pid)])
+        tty = self.tmux('list-clients', '-F', '#{client_pid} #{client_tty}').split()
+        self.assertEqual(tty[0], str(pid))
+        argv = json.loads(record.read_text())
+        self.assertEqual(argv[:4], ['run', '--no-project', '--python', '>=3.11'])
+        self.assertEqual(Path(argv[4]).resolve(), self.repo / 'bin/ssh_picker.py')
+        self.assertEqual(argv[5:], ['--new-tab', '--client-pid', str(pid), '--client-tty', tty[1]])
 
 
 if __name__ == '__main__':

@@ -93,7 +93,7 @@ def render(tmux_only=False):
             ("Ctrl+Shift+F2", "Open a new kitty tab with the SSH host picker, from any tab"),
         ],
         "SSH / servers": [
-            ("Ctrl+B → F2", "Choose a host tagged dalftui; open a new kitty tab with remote tmux; kitty handles it in SSH tabs"),
+            ("Ctrl+B → F2", "Open a new kitty tab to choose a host tagged dalftui; also in SSH tabs"),
             ("Type / arrows / Enter", "Filter hosts / select / connect in the host picker"),
             ("Esc", "Close the host picker"),
         ],

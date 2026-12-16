@@ -280,7 +280,13 @@ def pick_host(*, refresh=False):
     if ssh_picker.curses is None:
         raise RuntimeError('The SSH picker requires Python curses support. '
                            'Use --connect HOST to connect directly.')
-    return ssh_picker.curses.wrapper(ssh_picker.pick, hosts, action='connect')
+    # Name a Ctrl+B F2 tab until --connect titles it user@host.
+    ssh_picker.set_terminal_title('SSH hosts')
+    try:
+        return ssh_picker.curses.wrapper(ssh_picker.pick, hosts, action='connect')
+    except ssh_picker.curses.error as error:
+        # main reports RuntimeError and waits, so kitty does not close the tab at once.
+        raise RuntimeError(f'The terminal could not show the picker: {error}') from error
 
 
 def connection_details(host):
@@ -763,6 +769,22 @@ def connect(host, transport=None, *, mode='normal', check=None):
     return connection.run()
 
 
+def open_picker_tab(client_pid, client_tty, *, refresh=False):
+    """Linux Ctrl+B F2: open a kitty tab that picks a host; return an exit status."""
+    from .linux import ssh_picker, tmux_editor
+    try:
+        ssh_picker.open_picker_tab(client_pid, refresh=refresh)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        message = f'SSH picker: {error}'
+        if not client_tty:
+            print(message, file=sys.stderr)
+            return 1
+        # tmux runs this with run-shell -b, which would cover the pane with any output
+        # or failure status in view mode; the client's status line shows the error.
+        tmux_editor.notify_error(message, client_tty)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
@@ -770,6 +792,9 @@ def main():
     action.add_argument('--pick', action='store_true',
                         help='Choose a host in a full-screen grid and connect here (Windows default)')
     action.add_argument('--list', action='store_true', help='Print the host list without connecting')
+    action.add_argument('--new-tab', action='store_true',
+                        help='Linux: open a kitty tab in the --client-pid window and choose a host '
+                             'there; Esc closes the tab')
     session = parser.add_mutually_exclusive_group()
     session.add_argument('--plain', action='store_true', help='With --connect: bypass tmux')
     session.add_argument('--ops', action='store_true', help='With --connect: open three ops panes')
@@ -783,9 +808,7 @@ def main():
                         help='macOS: the tmux client terminal type; iTerm2 opens iTerm2, otherwise Terminal.app')
     parser.add_argument('--client-pid', type=int,
                         help='Linux: the tmux client process, whose kitty window gets the new tab')
-    parser.add_argument('--kitty-window-from-env', action='store_true',
-                        help='Linux: open the new tab next to the kitty window named by this '
-                             "process's own environment (kitty's Ctrl+B F2 overlay in SSH tabs)")
+    parser.add_argument('--client-tty', help='Linux: with --new-tab, the tmux client that shows errors')
     args = parser.parse_args()
     if sys.version_info < (3, 11):
         parser.error('Python 3.11 or newer is required.')
@@ -793,8 +816,8 @@ def main():
         parser.error('--refresh-hosts cannot be used with --connect')
     if (args.plain or args.ops or args.check is not None) and not args.connect:
         parser.error('--plain, --ops and --check require --connect HOST')
-    if args.kitty_window_from_env and args.client_pid is not None:
-        parser.error('--kitty-window-from-env cannot be used with --client-pid')
+    if args.new_tab and (args.client_pid is None or not sys.platform.startswith('linux')):
+        parser.error('--new-tab requires Linux and --client-pid')
     refresh_options = {'refresh': True} if args.refresh_hosts else {}
     if args.connect:
         selection = args.connect
@@ -821,9 +844,13 @@ def main():
                 except (EOFError, KeyboardInterrupt):
                     pass
             return 1
-    from .linux import ssh_picker
-    return ssh_picker.run_picker(parser, **refresh_options, terminal_type=args.terminal_type,
-                                 client_pid=args.client_pid, own_window=args.kitty_window_from_env)
+    if args.new_tab:  # Linux only, and never with --pick.
+        status = open_picker_tab(args.client_pid, args.client_tty, **refresh_options)
+    else:
+        from .linux import ssh_picker
+        status = ssh_picker.run_picker(parser, **refresh_options, terminal_type=args.terminal_type,
+                                       client_pid=args.client_pid)
+    return status
 
 
 if __name__ == '__main__':

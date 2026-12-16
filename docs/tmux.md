@@ -3,8 +3,9 @@
 ## Shortcuts
 
 - **Ctrl+B, then F1:** open the keyboard shortcut guide.
-- **Ctrl+B, then F2:** desktop mode: choose an SSH host and open it in a new tab of the current kitty window.
-  In a kitty SSH tab, kitty handles the key before the remote tmux and shows the picker over the tab.
+- **Ctrl+B, then F2:** desktop mode: open a new tab with the SSH host picker in the current kitty window.
+  **Esc** closes the tab; a chosen host connects in it. In a kitty SSH tab, kitty handles the key
+  before the remote tmux.
 - **Ctrl+Shift+F2** (kitty or Windows Terminal, not a tmux key): choose an SSH host in a new local tab,
   even from an SSH or `dssh` tab running remote tmux.
 - **Ctrl+B, then h:** macOS mode: choose an SSH host and open a Terminal.app or iTerm2 window.

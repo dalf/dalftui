@@ -51,7 +51,7 @@ The table's shortcuts are tmux keys: they work in any terminal, including over S
 | Action | Keys | Notes |
 | --- | --- | --- |
 | Shortcut guide | `Ctrl+B` `F1` | |
-| Pick SSH host | `Ctrl+B` `F2` | Linux desktop profile only; opens a new kitty tab in the same window. In a kitty SSH tab, kitty takes the key itself and shows the picker over the tab. On Windows, works at the PowerShell prompt (not in dssh tabs), or run `dssh`; Windows Terminal's `Ctrl+Shift+F2` opens it in a new tab from any tab. On macOS, `Ctrl+B` `h` opens a Terminal.app or iTerm2 window; iTerm2 asks once to confirm and may open a tab |
+| Pick SSH host | `Ctrl+B` `F2` | Linux desktop profile only; opens a new kitty tab with the picker in the same window: `Esc` closes it, `Enter` connects in it. In a kitty SSH tab, kitty takes the key itself. On Windows, works at the PowerShell prompt (not in dssh tabs), or run `dssh`; Windows Terminal's `Ctrl+Shift+F2` opens it in a new tab from any tab. On macOS, `Ctrl+B` `h` opens a Terminal.app or iTerm2 window; iTerm2 asks once to confirm and may open a tab |
 | Open folder in VS Code | `Ctrl+B` `F3` or `v` | Also at the Windows PowerShell prompt. Remote needs dalftui on the server and a picker or `dssh` connection |
 | New tmux window | `Ctrl+B` `c` | |
 | Previous / next tmux window | `Ctrl+B` `p` / `n` | |
@@ -108,7 +108,7 @@ kitty keys (Linux desktop), one kitty tab per host:
 | `Ctrl+Shift+P` `F` / `L` / `W` / `H` | Insert a path / line / word / hash picked from the screen |
 | `Ctrl+Shift+=` / `-` / `Backspace` | Larger / smaller / reset font |
 | `Ctrl+Shift+F2` | Open a new tab with the SSH picker; the host connects in that tab. Replaces kitty's key for editing kitty.conf |
-| `Ctrl+B` `F2` in an SSH tab | Show the SSH picker over the tab; the remote tmux still receives `Ctrl+B` with any other key |
+| `Ctrl+B` `F2` in an SSH tab | Same as `Ctrl+Shift+F2`; the remote tmux still receives `Ctrl+B` with any other key |
 
 Select, copy, paste:
 

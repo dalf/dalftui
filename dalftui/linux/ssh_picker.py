@@ -161,7 +161,7 @@ def open_mac_window(command, app):
         raise RuntimeError(result.stderr.strip() or f'Could not open {app}')
 
 
-def open_window(host, terminal_type='', client_pid=None, own_window=False):
+def open_window(host, terminal_type='', client_pid=None):
     from .. import ssh
     from ..host_picker import HostAction
 
@@ -175,26 +175,33 @@ def open_window(host, terminal_type='', client_pid=None, own_window=False):
         open_mac_window(command, 'iTerm' if terminal_type.startswith('iTerm2') else 'Terminal')
         return
 
-    if own_window:
-        # kitty started this picker in an overlay of an SSH tab and set KITTY_* for the
-        # overlay, so the new tab opens in the same kitty window. kitty keeps a TMUX
-        # inherited from where kitty itself started; it does not make KITTY_* stale.
-        client = os.environ
-    else:
-        # This popup's environment belongs to the kitty that started the tmux server;
-        # the tmux client's names the kitty window where the key was pressed.
-        from .tmux_editor import client_environment
-        client = client_environment(client_pid) if client_pid else {}
+    # Ctrl+B F2 bindings from before --new-tab still run this popup path until tmux
+    # reloads. The tab title is the user@host title that --connect sets.
+    launch_kitty_tab(command, client_pid)
+
+
+def open_picker_tab(client_pid, *, refresh=False):
+    """Ctrl+B F2: pick in a new kitty tab, which connects there or closes on Esc."""
+    from .. import ssh
+
+    command = [sys.executable, str(ssh.CHECKOUT_ROOT / 'bin/ssh_picker.py'), '--pick']
+    launch_kitty_tab([*command, '--refresh-hosts'] if refresh else command, client_pid)
+
+
+def launch_kitty_tab(command, client_pid):
+    """Run command in a new tab of the kitty window that shows this tmux client."""
+    # This helper's environment belongs to the kitty that started the tmux server;
+    # the tmux client's names the kitty window where the key was pressed.
+    from .tmux_editor import client_environment
+    client = client_environment(client_pid) if client_pid else {}
     socket, window = client.get('KITTY_LISTEN_ON'), client.get('KITTY_WINDOW_ID')
     # Other terminals started from kitty inherit KITTY_* but replace TERM.
     if not socket or not window or client.get('TERM') != 'xterm-kitty':
         raise RuntimeError('Open the picker in a kitty window started after ./install; '
-                           f'this {"window" if own_window else "tmux client"} has no kitty '
-                           'remote control socket')
+                           'this tmux client has no kitty remote control socket')
     kitten = shutil.which('kitten')
     if not kitten:
         raise RuntimeError('kitten was not found in PATH')
-    # The tab title is the user@host title that --connect sets.
     result = subprocess.run([kitten, '@', '--to', socket, 'launch', '--type=tab',
                              '--match', f'window_id:{window}', '--', *command],
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
@@ -202,7 +209,7 @@ def open_window(host, terminal_type='', client_pid=None, own_window=False):
         raise RuntimeError(result.stderr.strip() or 'Could not open a kitty tab')
 
 
-def run_picker(parser, *, refresh=False, terminal_type='', client_pid=None, own_window=False):
+def run_picker(parser, *, refresh=False, terminal_type='', client_pid=None):
     from .. import ssh
 
     if curses is None:
@@ -211,7 +218,7 @@ def run_picker(parser, *, refresh=False, terminal_type='', client_pid=None, own_
         hosts = ssh.target_hosts(refresh=True) if refresh else ssh.target_hosts()
         host = curses.wrapper(pick, hosts)
         if host:
-            open_window(host, terminal_type, client_pid, own_window)
+            open_window(host, terminal_type, client_pid)
     except (OSError, RuntimeError, curses.error) as error:
         print(f'Could not open SSH window: {error}', file=sys.stderr)
         try:

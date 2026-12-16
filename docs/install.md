@@ -94,7 +94,7 @@ plus the [selection rules](tmux.md#selecting-and-copying) shared with Windows Te
 live tmux bindings and lists no kitty keys on the server.
 **Ctrl+B, then F2** is disabled in server mode because its picker opens a
 local kitty tab. In a kitty SSH tab, the desktop's kitty handles **Ctrl+B, then F2**
-itself, so the picker still opens there.
+itself, so the picker tab still opens from there.
 
 On tmux 3.2, popup windows use a plain border and the terminal's default colors,
 and history searches share the normal command prompt history. tmux 3.3+ adds

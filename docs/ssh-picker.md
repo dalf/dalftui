@@ -18,14 +18,15 @@ credentials stay outside the repository. Git service entries such as GitHub
 and GitLab can remain untagged and stay out of the picker.
 
 In the picker, type to filter, use the arrows to select, and press **Enter** to
-connect. **Esc** cancels. On Linux, **Ctrl+B, then F2** opens the picker and Enter
-opens a new tab in the kitty window where you pressed the key, through kitty's
-remote control socket; kitty processes started before `./install` have no socket
-and show an error. An SSH tab runs no local tmux, so kitty itself takes **Ctrl+B,
-then F2** there and shows the picker over the tab; **Ctrl+B** with any other key still
-reaches the remote tmux. kitty holds that **Ctrl+B** until the next key, then sends both
-to the tab active at that moment. **Ctrl+Shift+F2** opens a new kitty tab with the picker from
-any tab, and the chosen host connects in that tab. On macOS, **Ctrl+B, then h** opens the picker and Enter
+connect. **Esc** cancels. On Linux, **Ctrl+B, then F2** opens a new tab with the
+picker in the kitty window where you pressed the key, through kitty's remote control
+socket: **Esc** closes the tab and kitty returns to the previous one, and Enter
+connects in it. kitty processes started before `./install` have no socket, and the
+error appears in the tmux status line. An SSH tab runs no local tmux, so kitty itself
+takes **Ctrl+B, then F2** there and opens the same tab; **Ctrl+B** with any other key
+still reaches the remote tmux. kitty holds that **Ctrl+B** until the next key, then
+sends both to the tab active at that moment. **Ctrl+Shift+F2** opens the picker tab
+from any kitty tab. On macOS, **Ctrl+B, then h** opens the picker and Enter
 opens a Terminal.app window, or iTerm2 from an iTerm2 client; iTerm2 asks once to
 confirm running the file and may open a tab. OpenSSH resolves tags, so wildcard, `Match`, and included
 settings apply. Wildcard rules are not individual hosts. You can type a full
@@ -79,8 +80,8 @@ hosts still cannot fit, use **Page Up/Page Down**; the footer shows the visible
 range. **Home/End** select the first/last host and **Ctrl+U** clears the filter.
 Filtering is case-insensitive and accepts abbreviated hostnames and multiple
 search terms while preserving alphabetical order (ignoring case). Hosts are sorted
-down each column, then continue in the next column. The Linux tmux popup uses
-the full client size; run `./install` after updating to apply its new dimensions.
+down each column, then continue in the next column. The picker uses the whole tab
+(on macOS, the whole tmux client).
 
 Picker tag checks disable `CanonicalizeHostname` so building the list does not
 wait for DNS lookups, including when a VPN or private DNS is unavailable. Put
