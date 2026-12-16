@@ -119,6 +119,127 @@ class GitLabelTests(unittest.TestCase):
         self.assertEqual(result.stderr, '')
 
 
+SSH_DESTINATIONS = (
+    (['ssh', 'alice@box'], 'alice@box'),
+    (['ssh', '-p2222', '-l', 'bob', 'box'], 'bob@box'),
+    (['/usr/bin/ssh', '-J', 'gw', 'alice@box', 'uptime'], 'alice@box'),
+    (['ssh', 'box', '-p', '22', 'ls', '-l'], 'box'),
+    (['ssh', 'box', '-l', 'late', 'ls'], 'late@box'),
+    (['ssh', 'first@box', '-l', 'late'], 'first@box'),
+    (['ssh', '-o', 'User=carol', 'box'], 'carol@box'),
+    (['ssh', '-oUser carol', 'box'], 'carol@box'),
+    (['ssh', '-o', 'user = "dave"', 'box'], 'dave@box'),
+    (['ssh', '-oProxyCommand=sleep 30', 'h'], 'h'),
+    (['ssh', '-l', 'x', 'y@box'], 'x@box'),
+    (['ssh', '-vvA', '[::1]'], '::1'),
+    (['ssh', 'ssh://d@box:2200'], 'd@box'),
+    (['ssh', 'ssh://[fe80::1]:2200/'], 'fe80::1'),
+    (['ssh', 'ssh://box'], 'box'),
+    (['ssh', 'a@b@box'], 'a@b@box'),
+    (['ssh', '-t', '--', 'box', 'tmux', 'attach'], 'box'),
+    (['ssh', 'box', '--', '-l', 'x'], 'box'),
+    (['ssh', '-Z', 'box'], None),
+    (['ssh', '-V'], None),
+    (['ssh', '-G', 'box'], None),
+    (['ssh', '-Q', 'cipher'], None),
+    (['ssh', '-v'], None),
+    (['ssh', 'box', '-p'], None),
+    (['ssh', 'ssh://box/path'], None),
+    (['ssh'], None),
+)
+
+
+def procargs2(argv, path='/usr/bin/ssh'):
+    """Build a macOS KERN_PROCARGS2 buffer: argc, exec path, padding, argv, environment."""
+    return (len(argv).to_bytes(4, sys.byteorder) + path.encode() + b'\0\0\0'
+            + b''.join(word.encode() + b'\0' for word in argv) + b'HOME=/nowhere\0')
+
+
+class SshLabelTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='dalftui-ssh-label-')
+        self.addCleanup(temporary.cleanup)
+        self.proc = Path(temporary.name)
+
+    def test_destination_follows_ssh_option_parsing(self):
+        for argv, expected in SSH_DESTINATIONS:
+            with self.subTest(argv=argv):
+                self.assertEqual(tmux_label.ssh_destination(argv), expected)
+
+    def fake_process(self, pid, group, argv):
+        (self.proc / str(pid)).mkdir()
+        # A command name may contain spaces and parentheses; fields follow the last ')'.
+        (self.proc / str(pid) / 'stat').write_text(f'{pid} (odd ) name) S 1 {pid} {pid} 34816 {group} 0\n')
+        if argv is not None:
+            (self.proc / str(group)).mkdir(exist_ok=True)
+            (self.proc / str(group) / 'cmdline').write_bytes(b''.join(word.encode() + b'\0' for word in argv))
+
+    def run_main(self, *arguments):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(tmux_label.main(list(arguments)), 0)
+        return output.getvalue()
+
+    def test_linux_reads_the_foreground_job_from_proc(self):
+        self.fake_process(100, 200, ['ssh', '-o', 'ProxyCommand=nc %h 22', 'bob@web#1\x1b'])
+        with patch.object(tmux_label, 'PROC', self.proc), \
+                patch.object(tmux_label, 'location_label', side_effect=AssertionError):
+            self.assertEqual(self.run_main('--ssh-pid', '100', '/some/project'), 'bob@web##1\n')
+
+    def test_other_programs_and_unreadable_processes_use_the_location(self):
+        self.fake_process(100, 200, ['sshd', 'box'])
+        self.fake_process(101, 300, None)
+        self.fake_process(102, 400, ['ssh', '-V'])
+        self.fake_process(103, -1, None)
+        with patch.object(tmux_label, 'PROC', self.proc), patch.object(tmux_label, 'MACOS', False), \
+                patch.object(tmux_label, 'git_output', return_value=''):
+            for pid in ('100', '101', '102', '103', '999'):
+                with self.subTest(pid=pid):
+                    self.assertEqual(self.run_main('--ssh-pid', pid, '/some/project'), 'project\n')
+
+    def test_macos_reads_arguments_with_sysctl_not_ps_args(self):
+        def ps(command, **_kwargs):
+            self.assertEqual(command, ['ps', '-o', 'tpgid=', '-p', '100'])
+            return subprocess.CompletedProcess(command, 0, '  200\n')
+
+        argv = ['ssh', '-oProxyCommand=sleep 60', '-l', 'bob', 'web1']
+        with patch.object(tmux_label, 'PROC', self.proc), patch.object(tmux_label, 'MACOS', True), \
+                patch.object(tmux_label.subprocess, 'run', side_effect=ps), \
+                patch.object(tmux_label, 'macos_arguments', return_value=procargs2(argv)) as sysctl:
+            self.assertEqual(tmux_label.foreground_argv(100), argv)
+            self.assertEqual(self.run_main('--ssh-pid', '100', '/some/project'), 'bob@web1\n')
+        sysctl.assert_called_with(200)
+
+    def test_macos_failures_use_the_location(self):
+        def ps(output, returncode=0):
+            def run(command, **_kwargs):
+                if command[0] == 'git':
+                    return subprocess.CompletedProcess(command, 128, '')
+                return subprocess.CompletedProcess(command, returncode, output)
+            return run
+
+        cases = ((ps('200\n'), None), (ps('200\n'), b''), (ps('200\n'), b'\x02\0\0\0/usr/bin/ssh\0ssh\0'),
+                 (ps('', 1), procargs2(['ssh', 'box'])), (ps('0\n'), procargs2(['ssh', 'box'])),
+                 (subprocess.TimeoutExpired('ps', 1), procargs2(['ssh', 'box'])))
+        for run, data in cases:
+            with self.subTest(run=run, data=data):
+                with patch.object(tmux_label, 'PROC', self.proc), patch.object(tmux_label, 'MACOS', True), \
+                        patch.object(tmux_label.subprocess, 'run', side_effect=run), \
+                        patch.object(tmux_label, 'macos_arguments', return_value=data):
+                    self.assertEqual(self.run_main('--ssh-pid', '100', '/some/project'), 'project\n')
+
+    def test_other_systems_without_proc_use_the_location(self):
+        with patch.object(tmux_label, 'PROC', self.proc), patch.object(tmux_label, 'MACOS', False), \
+                patch.object(tmux_label.subprocess, 'run', side_effect=FileNotFoundError('git')):
+            self.assertIsNone(tmux_label.foreground_argv(100))
+            self.assertEqual(self.run_main('--ssh-pid', '100', '/some/project'), 'project\n')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'KERN_PROCARGS2 is a macOS sysctl')
+    def test_macos_sysctl_reads_this_process(self):
+        data = tmux_label.macos_arguments(os.getpid())
+        self.assertEqual(tmux_label.parse_procargs2(data)[1:], sys.orig_argv[1:])
+
+
 @unittest.skipIf(os.name == 'nt', 'tmux clients require a POSIX terminal')
 @unittest.skipUnless(shutil.which('git'), 'Git is required')
 class TmuxLabelTests(install_tests.TmuxFixture):
@@ -165,7 +286,9 @@ class TmuxLabelTests(install_tests.TmuxFixture):
                 output.extend(os.read(self.master, 65536))
             # #() results belong to the persistent status client; a fresh
             # display-message command has a separate asynchronous job cache.
-            actual = re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]', b'', output).decode('utf-8', errors='replace')
+            # Drop OSC too: the outer terminal title can repeat a pane title verbatim.
+            actual = re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)', b'',
+                            output).decode('utf-8', errors='replace')
             if expected in actual:
                 return
         self.fail(f'Expected {expected!r} in the rendered status; got {actual[-1000:]!r}')
@@ -225,6 +348,72 @@ class TmuxLabelTests(install_tests.TmuxFixture):
         pane = self.program(project)
         self.wait_label(pane, f'{name}@main · codex')
         self.assertFalse(marker.exists())
+
+    def ssh_command(self, host, proxy):
+        """A real ssh whose ProxyCommand never connects or reads user configuration."""
+        return shlex.join(['ssh', '-F', os.devnull, '-o', 'BatchMode=yes',
+                           '-o', f'UserKnownHostsFile={os.devnull}',
+                           '-o', f'GlobalKnownHostsFile={os.devnull}',
+                           '-o', f'ProxyCommand={proxy}', '-l', 'bob', host])
+
+    def proxies(self):
+        silent = self.directory / 'silent-proxy'
+        silent.write_text('#!/bin/sh\nexec sleep 600\n')
+        titled = self.directory / 'titled-proxy'
+        # A remote shell or tmux would set the title through ssh's terminal.
+        titled.write_text('#!/bin/sh\nsleep 0.5\n'
+                          + r"""printf '\033]2;%s-title\033\\' "$1" >/dev/tty"""
+                          + '\nexec sleep 600\n')
+        for script in (silent, titled):
+            script.chmod(0o755)
+        return shlex.quote(str(silent)), shlex.quote(str(titled))
+
+    def type_line(self, pane, line):
+        # The status check also sees the pane, so typed text never contains an expected label.
+        self.tmux('send-keys', '-t', pane, '-l', line)
+        self.tmux('send-keys', '-t', pane, 'Enter')
+
+    @unittest.skipUnless(shutil.which('ssh'), 'OpenSSH is required')
+    def test_ssh_shows_the_remote_title_or_its_destination(self):
+        silent, titled = self.proxies()
+        prefix = f'dalftui-test-{os.getpid()}'
+        pane = self.tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-c', str(self.directory), '/bin/sh')
+        self.type_line(pane, self.ssh_command(f'{prefix}-web1.invalid', silent))
+        self.wait_label(pane, f'bob@{prefix}-web1.invalid · ssh')
+        self.tmux('send-keys', '-t', pane, 'C-c')
+        self.type_line(pane, r"printf '\033]2;%s-%s\033\\' local one")
+        self.wait_label(pane, 'local-one')
+
+        self.type_line(pane, self.ssh_command(f'{prefix}-web2.invalid', f'{titled} remote'))
+        self.wait_label(pane, 'remote-title')
+        self.assertEqual(self.tmux('show-options', '-pqv', '-t', pane, '@dalftui_title_command'), 'ssh')
+        self.tmux('send-keys', '-t', pane, 'C-c')
+        self.type_line(pane, r"printf '\033]2;%s-%s\033\\' local two")
+        self.wait_label(pane, 'local-two')
+        # pane_current_command names the shell, which is bash behind macOS /bin/sh.
+        self.assertNotEqual(self.tmux('show-options', '-pqv', '-t', pane, '@dalftui_title_command'), 'ssh')
+
+        # The local title cleared the marker, so a silent remote shows its destination.
+        self.type_line(pane, self.ssh_command(f'{prefix}-web3.invalid', silent))
+        self.wait_label(pane, f'bob@{prefix}-web3.invalid · ssh')
+
+    @unittest.skipUnless(shutil.which('ssh'), 'OpenSSH is required')
+    def test_remote_title_cannot_style_the_status_line(self):
+        _silent, titled = self.proxies()
+        host = f'dalftui-test-{os.getpid()}-styled.invalid'
+        pane = self.tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-c', str(self.directory), '/bin/sh')
+        # Unescaped, tmux would consume the directives and show only "evil-title".
+        self.type_line(pane, self.ssh_command(host, f"{titled} '#[fg=red,range=window|7]evil'"))
+        self.wait_label(pane, '#[fg=red,range=window|7]evil-title')
+
+    @unittest.skipUnless(shutil.which('ssh'), 'OpenSSH is required')
+    def test_ssh_started_as_the_window_command(self):
+        silent, _titled = self.proxies()
+        host = f'dalftui-test-{os.getpid()}-window.invalid'
+        pane = self.tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-n', 'ssh',
+                         '-c', str(self.directory), self.ssh_command(host, silent))
+        self.wait_label(pane, f'bob@{host} · ssh')
+
 
 
 if __name__ == '__main__':

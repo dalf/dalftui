@@ -112,7 +112,7 @@ live in `bin/`:
 | [bin/profile.ps1](../bin/profile.ps1) | PowerShell profile loader |
 | [bin/ssh-tab.ps1](../bin/ssh-tab.ps1) | Windows Terminal Ctrl+Shift+F2 SSH-tab launcher |
 | [bin/terminal_settings.py](../bin/terminal_settings.py) | Terminal settings CLI |
-| [bin/tmux_label.py](../bin/tmux_label.py) | Git/directory context for tmux program tabs |
+| [bin/tmux_label.py](../bin/tmux_label.py) | Git/directory context for tmux program tabs; destination of a foreground `ssh` |
 | [bin/tmux-start.sh](../bin/tmux-start.sh) | Local terminal startup target |
 | [bridge_protocol.py](../bridge_protocol.py) | Canonical standalone contract and version declaration |
 

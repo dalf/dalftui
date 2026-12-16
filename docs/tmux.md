@@ -361,6 +361,37 @@ to the directory name.
 Override `@dalftui_program_label` or `status-interval` in
 `~/.config/tmux/local.conf` to customize this behavior. To restore program-only
 labels, use `set -g @dalftui_program_label '#{window_name}'`.
+
+A pane running plain `ssh`, typed at a local prompt or started as a window's
+command, gets its own label (`@dalftui_ssh_label`):
+
+- If the remote side set a title, the tab shows it as text, with each `#`
+  doubled so that a remote title cannot add tmux styles, ranges or other
+  status-line directives. A dalftui server prompt sends
+  `host:repository@branch`, and a remote tmux or another prompt may send its
+  own title.
+- Otherwise it shows the destination as `user@host · ssh`, or `host · ssh` when
+  no user was given, for example `bob@web1 · ssh`. `bin/tmux_label.py --ssh-pid`
+  reads the user and host from the foreground ssh process's arguments, through
+  `/proc` on Linux and the `KERN_PROCARGS2` sysctl on macOS. It follows ssh's own
+  option parsing, including `-l`, `-o User=`, `user@host` and `ssh://` URLs, but
+  does not apply SSH configuration: a `Host` alias stays as typed. It never runs
+  `ssh -G`, which can run `Match exec` commands or look up DNS names.
+- If the arguments cannot be read or parsed, it shows the program label, such as
+  `dalftui@main · ssh`.
+
+A `pane-title-changed` hook records the foreground command when a pane's title
+changes, in the pane option `@dalftui_title_command`. A title set while ssh is
+in the foreground is trusted as the remote's. The record changes again only when
+the local shell sets a title, which the dalftui prompt does at every prompt; a
+local shell that never sets one can show the previous remote title for the next
+silent ssh. tmux caches the helper's output per pane and directory, so after
+switching hosts in the same pane, the label can show the previous destination
+for one `status-interval`. `sudo ssh`, wrappers and scripts named otherwise,
+autossh, mosh, and the dalftui SSH launcher run inside a local pane (which shows
+`· uv`) keep the program label. The outer terminal title (`set-titles-string`)
+is unchanged. The helper only reads local process information; it does not
+change the editor bridge.
 These labels affect tmux's status bar. The outer terminal title shows the SSH
 launcher's `username@host-alias`, including for shell-only sessions and after
 reattaching. Local sessions use the active pane's prompt/application title.
