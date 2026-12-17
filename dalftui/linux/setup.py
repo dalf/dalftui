@@ -1,5 +1,5 @@
 """Install stable configuration loaders and reload them without restarting sessions."""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -122,6 +122,8 @@ class Snapshot:
     kind: str
     value: bytes | str
     mode: int = 0o644
+    # The file's group; None lets write use the default. Not compared: check reports content, not ownership.
+    group: int | None = field(default=None, compare=False)
 
 
 class RefusedPath(ValueError):
@@ -136,7 +138,7 @@ def snapshot(path):
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
         raise RefusedPath(f'Refusing to replace a directory or special file: {path}')
-    return Snapshot('file', path.read_bytes(), stat.S_IMODE(info.st_mode))
+    return Snapshot('file', path.read_bytes(), stat.S_IMODE(info.st_mode), info.st_gid)
 
 
 @dataclass(frozen=True)
@@ -168,7 +170,14 @@ def write(path, item):
                 stream.write(item.value)
                 stream.flush()
                 os.fsync(stream.fileno())
-                os.fchmod(stream.fileno(), item.mode)
+                mode = item.mode
+                # The group is set before the mode, so group bits never apply to another group.
+                if item.group is not None and os.fstat(stream.fileno()).st_gid != item.group:
+                    try:
+                        os.fchown(stream.fileno(), -1, item.group)
+                    except OSError:  # EPERM when not a member, EINVAL when unmapped in a user namespace.
+                        mode = mode & ~0o070 | (mode & 0o007) << 3  # No more for the group than others.
+                os.fchmod(stream.fileno(), mode)
         else:
             os.close(descriptor)
             temporary.unlink()
@@ -465,12 +474,20 @@ def plan(paths, repo, profile, azerty):
             refused[path] = str(error)
             desired.append((role, path, None))
 
-    computed('rc', rc, lambda: Snapshot('file', rc_with_prompt(paths, snapshot(rc.resolve()), loader_name)))
+    def merged(target, content):
+        """A file replacing path, or the link to target, with target's permissions and group."""
+        if target and target.kind == 'file':
+            return replace(target, value=content)
+        return Snapshot('file', content)
+
+    computed('rc', rc, lambda: merged(target := snapshot(rc.resolve()), rc_with_prompt(paths, target, loader_name)))
     if profile in ('desktop', 'macos') and vscode_present(paths):
         def vscode_wanted():
             settings = vscode_settings_bytes(paths.vscode_settings)
             # Already set: the file, or the link to it, stays as it is.
-            return snapshot(paths.vscode_settings) if settings is None else Snapshot('file', settings)
+            if settings is None:
+                return snapshot(paths.vscode_settings)
+            return merged(snapshot(paths.vscode_settings.resolve()), settings)
         computed('vscode', paths.vscode_settings, vscode_wanted)
     local_files = [(paths.config_dir / 'tmux/local.conf', LOCAL_TMUX)]
     if profile == 'desktop':
@@ -490,7 +507,7 @@ def plan(paths, repo, profile, azerty):
             entries.append(Planned(role, path, None, wanted, str(error)))
             continue
         if previous and previous.kind == wanted.kind == 'file':
-            wanted = replace(wanted, mode=previous.mode)
+            wanted = replace(wanted, mode=previous.mode, group=previous.group)
         if previous != wanted and edited_loader(paths, role, previous):
             entries.append(Planned(role, path, previous, wanted, f'Managed loader was edited: {path}. '
                                    'Move overrides to the local file first.', edited=True))

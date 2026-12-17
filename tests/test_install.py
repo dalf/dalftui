@@ -2,6 +2,7 @@
 # The module also holds the private tmux and environment fixtures other suites share.
 # pylint: disable=too-many-lines
 from contextlib import redirect_stdout
+import errno
 import io
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -309,6 +310,19 @@ class InstallationTests(DisposableSetup):
         self.assertIn('in Windows Terminal, select before', content)
         self.assertIn('Shift+Insert', content)
 
+
+class WriteTests(unittest.TestCase):
+    def test_a_group_that_cannot_be_kept_gets_no_more_than_others(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'written'
+            with patch.object(setup.os, 'fchown', side_effect=PermissionError):
+                setup.write(path, setup.Snapshot('file', b'x', 0o640, os.getegid() + 1))
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            with patch.object(setup.os, 'fchown', side_effect=OSError(errno.EINVAL, 'unmapped')):
+                setup.write(path, setup.Snapshot('file', b'x', 0o664, os.getegid() + 1))
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+
+
 class PromptTests(DisposableSetup):
     def test_block_is_appended_once_and_preserves_bashrc(self):
         self.paths.bashrc.write_text('alias ll="ls -l"')
@@ -343,6 +357,38 @@ class PromptTests(DisposableSetup):
         self.assertFalse(self.paths.bashrc.is_symlink())
         self.assertTrue(self.paths.bashrc.read_text().startswith('alias ll="ls -l"\n' + setup.PROMPT_MARKER))
         self.assertEqual((store / 'bashrc').read_text(), 'alias ll="ls -l"\n')
+
+    def test_symlinked_private_bashrc_keeps_its_permissions(self):
+        store = self.directory / 'dotfiles'
+        store.mkdir()
+        (store / 'bashrc').write_text('export TOKEN=secret\n')
+        (store / 'bashrc').chmod(0o600)
+        self.paths.bashrc.symlink_to(store / 'bashrc')
+        self.install(profile='server')
+        self.assertFalse(self.paths.bashrc.is_symlink())
+        self.assertEqual(stat.S_IMODE(self.paths.bashrc.stat().st_mode), 0o600)
+        self.assertEqual((store / 'bashrc').read_text(), 'export TOKEN=secret\n')
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(setup.check(self.paths, self.repo, profile='server'), 0)
+            setup.uninstall(self.paths)
+        self.assertEqual(self.paths.bashrc.read_text(), 'export TOKEN=secret\n')
+        self.assertEqual(stat.S_IMODE(self.paths.bashrc.stat().st_mode), 0o600)
+
+    def test_linked_bashrc_keeps_its_group_when_the_user_is_a_member(self):
+        groups = [group for group in os.getgroups() if group != os.getegid()]
+        if not groups:
+            self.skipTest('needs a supplementary group')
+        target = self.directory / 'bashrc'
+        target.write_text('alias ll="ls -l"\n')
+        target.chmod(0o640)
+        try:
+            os.chown(target, -1, groups[0])
+        except OSError:  # An unmapped group inside a user namespace.
+            self.skipTest('cannot give the file a supplementary group')
+        self.paths.bashrc.symlink_to(target)
+        self.install(profile='server')
+        info = self.paths.bashrc.stat()
+        self.assertEqual((info.st_gid, stat.S_IMODE(info.st_mode)), (groups[0], 0o640))
 
     def test_dry_run_reports_without_changing_bashrc(self):
         self.paths.bashrc.write_text('export EDITOR=vi\n')
@@ -469,6 +515,17 @@ class VSCodeTests(DisposableSetup):
         installed = self.paths.vscode_settings.read_bytes()
         self.assertTrue(installed.startswith(b'\xef\xbb\xbf{\r\n  // mine\r\n'))
         self.assertEqual(json.loads(terminal.clean_jsonc(installed.decode('utf-8-sig'))), terminal.VSCODE_SETTINGS)
+
+    def test_linked_private_settings_keep_their_permissions(self):
+        target = self.directory / 'settings.json'
+        target.write_text('{"mine": 1}\n')
+        target.chmod(0o600)
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.symlink_to(target)
+        self.install()
+        self.assertFalse(self.paths.vscode_settings.is_symlink())
+        self.assertEqual(stat.S_IMODE(self.paths.vscode_settings.stat().st_mode), 0o600)
+        self.assertEqual(target.read_text(), '{"mine": 1}\n')
 
     def test_malformed_settings_stop_before_any_change(self):
         self.paths.vscode_settings.parent.mkdir(parents=True)
