@@ -177,6 +177,8 @@ mise tasks
 | `mise run test:powershell` | Windows setup and profile integration |
 | `mise run install:linux` | Linux installation through `./install` |
 | `mise run install:windows` | Windows installation through `install.ps1` |
+| `mise run drift:linux` | Linux drift check through `./install --check` |
+| `mise run drift:windows` | Windows drift check through `install.ps1 -Check` |
 | `mise run uninstall:linux` | Linux uninstall through `./install --uninstall` |
 | `mise run uninstall:windows` | Windows uninstall through `install.ps1 -Uninstall` |
 | `mise run reload:linux` | Reload Linux settings through `./bin/reload` |
@@ -188,6 +190,7 @@ platform. They accept the existing scripts' options after `--`:
 ```sh
 mise run install:linux -- --dry-run
 mise run install:linux -- --server --dry-run
+mise run drift:linux -- --server
 mise run reload:linux -- --socket /path/to/socket
 ```
 

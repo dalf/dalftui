@@ -33,7 +33,8 @@ function ConvertTo-DalftuiSingleQuotedLiteral([string]$Value) {
 }
 try {
     foreach ($function in @('Find-DalftuiApplication', 'Write-DalftuiProfile',
-                             'Set-DalftuiTerminalShortcut', 'Invoke-DalftuiWindowsSetup')) {
+                             'Set-DalftuiTerminalShortcut', 'Invoke-DalftuiWindowsSetup',
+                             'Get-DalftuiProfileUpdate', 'Invoke-DalftuiWindowsCheck')) {
         Assert-True (Test-Path -LiteralPath ("Function:\" + $function)) `
             "Dot-sourcing root install.ps1 must expose $function without running setup"
     }
@@ -56,7 +57,7 @@ function Invoke-DalftuiWindowsSetup {
     [CmdletBinding()]
     param([string]$TargetProfile,
           [string]$Checkout, [switch]$NoTerminal, [string[]]$SettingsPaths,
-          [string]$SelectedVSCodePath, [switch]$Uninstall, [switch]$DryRun)
+          [string]$SelectedVSCodePath, [switch]$Uninstall, [switch]$DryRun, [switch]$Check)
     if ($env:DALFTUI_SETUP_PROBE_FAIL) { throw 'probe failure' }
     $result = [ordered]@{
         TargetProfile = $TargetProfile
@@ -64,6 +65,7 @@ function Invoke-DalftuiWindowsSetup {
         NoTerminal = [bool]$NoTerminal
         Uninstall = [bool]$Uninstall
         DryRun = [bool]$DryRun
+        Check = [bool]$Check
         SettingsPaths = @($SettingsPaths)
         SelectedVSCodePath = $SelectedVSCodePath
         ProcessPolicy = (Get-ExecutionPolicy -Scope Process).ToString()
@@ -71,6 +73,7 @@ function Invoke-DalftuiWindowsSetup {
     [IO.File]::WriteAllText($env:DALFTUI_SETUP_PROBE,
         (ConvertTo-Json -Compress -Depth 3 -InputObject $result),
         [Text.UTF8Encoding]::new($false))
+    if ($Check) { return [int]$env:DALFTUI_SETUP_PROBE_STATUS }
 }
 '@
     [IO.File]::WriteAllText((Join-Path $forwardingCheckout 'dalftui\windows\setup.ps1'),
@@ -127,6 +130,7 @@ function Invoke-DalftuiWindowsSetup {
                  $forwarded.Checkout -eq $forwardingCheckout) `
         'The public setup wrapper must leave profile discovery to the installer by default'
     Assert-True (-not $forwarded.Uninstall -and -not $forwarded.DryRun) 'Setup must not uninstall by default'
+    Assert-True (-not $forwarded.Check) 'Setup must not only check by default'
     [IO.File]::WriteAllLines($runner, @(('& ' + $wrapperLiteral + ' -Uninstall -DryRun -SkipTerminal'),
         'exit $LASTEXITCODE'), [Text.UTF8Encoding]::new($true))
     $null = & $probeShell -NoLogo -NoProfile -File $runner
@@ -150,6 +154,53 @@ function Invoke-DalftuiWindowsSetup {
     Assert-True (($failureOutput | Out-String).Contains('Setup failed: probe failure')) `
         'A setup implementation failure must retain the Setup failed message'
     Remove-Item Env:\DALFTUI_SETUP_PROBE_FAIL
+    # -Check forwards the other options and exits with the check's status.
+    foreach ($checkStatus in @(0, 1, 2)) {
+        $env:DALFTUI_SETUP_PROBE_STATUS = [string]$checkStatus
+        [IO.File]::WriteAllLines($runner, @(('& ' + $wrapperLiteral + ' -Check -SkipTerminal -ProfilePath ' +
+            (ConvertTo-DalftuiSingleQuotedLiteral $targetProfile)), 'exit $LASTEXITCODE'),
+            [Text.UTF8Encoding]::new($true))
+        $null = & $probeShell -NoLogo -NoProfile -File $runner
+        $checkExitCode = $LASTEXITCODE
+        $forwarded = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($probeLog))
+        Assert-True ($checkExitCode -eq $checkStatus) "-Check must exit with the check status $checkStatus"
+        Assert-True ($forwarded.Check -and $forwarded.NoTerminal -and $forwarded.TargetProfile -eq $targetProfile -and
+                     -not $forwarded.Uninstall -and -not $forwarded.DryRun -and
+                     $forwarded.Checkout -eq $forwardingCheckout) `
+            'The public setup wrapper must forward -Check with the other options'
+    }
+    Remove-Item Env:\DALFTUI_SETUP_PROBE_STATUS
+    foreach ($conflicting in @('-Uninstall', '-DryRun', '-Uninstall -DryRun')) {
+        [IO.File]::Delete($probeLog)
+        [IO.File]::WriteAllLines($runner, @(('& ' + $wrapperLiteral + ' -Check ' + $conflicting),
+            'exit $LASTEXITCODE'), [Text.UTF8Encoding]::new($true))
+        try {
+            $ErrorActionPreference = 'Continue'
+            $failureOutput = & $probeShell -NoLogo -NoProfile -File $runner 2>&1
+            $failureExitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousErrorActionPreference
+        }
+        Assert-True ($failureExitCode -eq 2 -and -not [IO.File]::Exists($probeLog)) `
+            "-Check $conflicting must fail with status 2 before running setup"
+        Assert-True (($failureOutput | Out-String).Contains('Check failed: -Check cannot')) `
+            "-Check $conflicting must explain the conflict"
+    }
+    [IO.File]::WriteAllLines($runner, @(('& ' + $wrapperLiteral + ' -Check'), 'exit $LASTEXITCODE'),
+        [Text.UTF8Encoding]::new($true))
+    $env:DALFTUI_SETUP_PROBE_FAIL = '1'
+    try {
+        $ErrorActionPreference = 'Continue'
+        $failureOutput = & $probeShell -NoLogo -NoProfile -File $runner 2>&1
+        $failureExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+        Remove-Item Env:\DALFTUI_SETUP_PROBE_FAIL
+    }
+    Assert-True ($failureExitCode -eq 2 -and ($failureOutput | Out-String).Contains('Check failed: probe failure')) `
+        'A check that cannot run must return status 2 with the Check failed message'
+    [IO.File]::WriteAllLines($runner, @(('& ' + $wrapperLiteral), 'exit $LASTEXITCODE'),
+        [Text.UTF8Encoding]::new($true))
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         # Exercise the CMD installer through the renamed PowerShell entrypoint
         # in a copied checkout, without touching any real profile or packages.
@@ -545,6 +596,205 @@ function Invoke-DalftuiWindowsSetup {
     [IO.File]::WriteAllText($profile, '# >>> dalftui >>>')
     Assert-Throws { Write-DalftuiProfile -Path $profile -Checkout $checkout } 'An incomplete block must not be overwritten'
     Assert-True ([IO.File]::ReadAllText($profile) -eq '# >>> dalftui >>>') 'Malformed profile must remain untouched'
+
+    # The check reports what setup would change in each profile, VS Code configuration and
+    # dependency, without writing. Terminal settings have Python tests; -NoTerminal skips them.
+    $checkDirectory = Join-Path $root 'check profiles'
+    [IO.Directory]::CreateDirectory($checkDirectory) | Out-Null
+    $checkProfiles = [ordered]@{}
+    foreach ($name in @('missing', 'personal', 'installed', 'moved', 'edited', 'duplicated')) {
+        $checkProfiles[$name] = Join-Path $checkDirectory ($name + ' profile.ps1')
+    }
+    [IO.File]::WriteAllText($checkProfiles['personal'], "# personal`r`n")
+    Write-DalftuiProfile -Path $checkProfiles['installed'] -Checkout $checkout
+    Write-DalftuiProfile -Path $checkProfiles['moved'] -Checkout $moved
+    [IO.File]::WriteAllText($checkProfiles['edited'],
+        "# >>> dalftui >>>`n. 'C:\old\bin/profile.ps1'`nSet-Alias x y`n# <<< dalftui <<<`n")
+    [IO.File]::WriteAllText($checkProfiles['duplicated'], "# >>> dalftui >>>`n# >>> dalftui >>>`n# <<< dalftui <<<`n")
+    $checkConfig = Join-Path $checkDirectory 'dalftui\config.json'
+    function Get-DalftuiCheckSnapshot {
+        return (@(Get-ChildItem -LiteralPath $checkDirectory -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $_.FullName + '=' + $_.LastWriteTimeUtc.Ticks + '=' + [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName))
+        }) -join "`n")
+    }
+    $checkBefore = Get-DalftuiCheckSnapshot
+    $previousSystemRoot = $env:SystemRoot
+    $global:dalftuiCheckFont = $true
+    $global:dalftuiCheckPython = $true
+    $global:dalftuiCheckOhMyPosh = $true
+    $global:dalftuiCheckFoundCode = $null
+    $global:dalftuiCheckUv = $null
+    # A fake uv that knows of an installed Python only when dalftuiCheckPythonPath is set, and
+    # a fake Python that records its arguments instead of checking Terminal settings.
+    $checkTools = Join-Path $root 'check tools'
+    [IO.Directory]::CreateDirectory($checkTools) | Out-Null
+    $fakeUv = Join-Path $checkTools 'uv.ps1'
+    [IO.File]::WriteAllText($fakeUv, @'
+$global:dalftuiCheckUvArguments = @($args)
+if (-not $global:dalftuiCheckPythonPath) { [Console]::Error.WriteLine('No interpreter found'); exit 2 }
+$global:dalftuiCheckPythonPath
+exit 0
+'@)
+    $fakePython = Join-Path $checkTools 'python.ps1'
+    [IO.File]::WriteAllText($fakePython, @'
+$global:dalftuiCheckPythonArguments = @($args)
+'Differs: fake terminal settings (profile defaults)'
+exit 1
+'@)
+    $global:dalftuiCheckProfiles = @($checkProfiles.Values)
+    try {
+        if (-not $env:SystemRoot) { $env:SystemRoot = [IO.Path]::GetPathRoot($root) }
+        & {
+            function Test-DalftuiWindowsPlatform { return $true }
+            function Get-DalftuiProfilePaths([string]$TargetProfile) { return $global:dalftuiCheckProfiles }
+            function Find-DalftuiPython {
+                if (-not $global:dalftuiCheckPython) { throw 'Install uv first.' }
+                $source = 'unused-uv'
+                if ($global:dalftuiCheckUv) { $source = $global:dalftuiCheckUv }
+                return [pscustomobject]@{Source = $source; Arguments = @('run')}
+            }
+            function Find-DalftuiApplication([string]$Name) {
+                if ($Name -eq 'oh-my-posh' -and -not $global:dalftuiCheckOhMyPosh) { return $null }
+                return [pscustomobject]@{Name = $Name; Source = 'fake-' + $Name}
+            }
+            # Setup also searches the User and Machine PATH entries; the check must too.
+            function Update-DalftuiProcessPath { $env:PATH += [IO.Path]::PathSeparator + 'dalftui-user-path' }
+            function Install-DalftuiNerdFont([string]$OhMyPosh) { throw 'The check must not install a font.' }
+            function Test-DalftuiNerdFont { return $global:dalftuiCheckFont }
+            function Get-DalftuiVSCodeConfigPath { return $checkConfig }
+            function Find-DalftuiVSCode([string]$PathValue) {
+                if (-not $env:PATH.Contains('dalftui-user-path')) { return $null }
+                return $global:dalftuiCheckFoundCode
+            }
+            # Collect the reported lines; only the status may reach the pipeline.
+            function Write-Host([string]$Object) { $global:dalftuiCheckLines.Add($Object) }
+            function Get-DalftuiCheckResult([string]$SelectedVSCodePath, [switch]$Terminal) {
+                $global:dalftuiCheckLines = [Collections.Generic.List[string]]::new()
+                $status = @(Invoke-DalftuiWindowsSetup -Check -NoTerminal:(-not $Terminal) -Checkout $checkout `
+                    -SelectedVSCodePath $SelectedVSCodePath)
+                Assert-True (-not $env:PATH.Contains('dalftui-user-path')) 'The check must restore the process PATH' 
+                return [pscustomobject]@{Status = $status; Text = ($global:dalftuiCheckLines -join "`n")}
+            }
+
+            $result = Get-DalftuiCheckResult
+            $expected = @(
+                ('Missing: ' + $checkProfiles['missing']),
+                ('Missing: ' + $checkProfiles['personal'] + ' (no dalftui block)'),
+                ('OK: ' + $checkProfiles['installed']),
+                ('Differs: ' + $checkProfiles['moved'] + ' (loads ' + (Join-Path $moved 'bin/profile.ps1') + ')'),
+                ('Differs: ' + $checkProfiles['edited'] + ' (the dalftui block was edited)'),
+                ('Edited: ' + $checkProfiles['duplicated'] +
+                    ' (the dalftui block is incomplete or duplicated; repair its markers)'),
+                'OK: FiraCode Nerd Font Mono',
+                'Note: VS Code not found; setup leaves it unconfigured.',
+                'Note: -SkipTerminal; Windows Terminal and VS Code settings are not checked.',
+                '5 item(s) differ; repair the edited file(s) first, then run .\install.cmd to update.')
+            foreach ($line in $expected) {
+                Assert-True ($result.Text.Contains($line)) "The check must report '$line': $($result.Text)"
+            }
+            Assert-True ($result.Status.Count -eq 1 -and $result.Status[0] -eq 1) `
+                "Profiles that setup would change must make the check return 1: $($result.Status)"
+
+            $global:dalftuiCheckProfiles = @($checkProfiles['installed'])
+            $result = Get-DalftuiCheckResult
+            Assert-True ($result.Status[0] -eq 0 -and $result.Text.Contains('In sync with the Windows installation.')) `
+                "A configured installation must be in sync: $($result.Text)"
+            $global:dalftuiCheckFont = $false
+            $result = Get-DalftuiCheckResult
+            Assert-True ($result.Status[0] -eq 1 -and $result.Text.Contains('Missing: FiraCode Nerd Font Mono') -and
+                         $result.Text.Contains('1 item(s) differ')) "A missing font must be reported: $($result.Text)"
+            $global:dalftuiCheckFont = $true
+
+            # Dependencies that setup requires make the check fail with status 1.
+            $global:dalftuiCheckPython = $false
+            $global:dalftuiCheckOhMyPosh = $false
+            $result = Get-DalftuiCheckResult
+            Assert-True ($result.Status[0] -eq 1 -and $result.Text.Contains('Requires: uv') -and
+                         $result.Text.Contains('Requires: Oh My Posh')) "Missing dependencies must be reported: $($result.Text)"
+            $global:dalftuiCheckPython = $true
+            $global:dalftuiCheckOhMyPosh = $true
+
+            # The VS Code configuration follows setup's selection without being written.
+            $portableApp = Join-Path $portable 'Code.exe'
+            $result = Get-DalftuiCheckResult -SelectedVSCodePath $portable
+            Assert-True ($result.Status[0] -eq 1 -and $result.Text.Contains('Missing: ' + $checkConfig) -and
+                         -not [IO.File]::Exists($checkConfig)) "A missing VS Code configuration must be reported: $($result.Text)"
+            Write-DalftuiVSCodeConfig -ConfigPath $checkConfig -Application $portable
+            $configBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($checkConfig))
+            $result = Get-DalftuiCheckResult -SelectedVSCodePath $portable
+            Assert-True ($result.Status[0] -eq 0 -and $result.Text.Contains('OK: ' + $checkConfig)) `
+                "A matching VS Code configuration must be in sync: $($result.Text)"
+            $result = Get-DalftuiCheckResult
+            Assert-True ($result.Status[0] -eq 0) 'Without -VSCodePath, the configured installation must be in sync'
+            $result = Get-DalftuiCheckResult -SelectedVSCodePath $project
+            Assert-True ($result.Status[0] -eq 1 -and
+                         $result.Text.Contains('Differs: ' + $checkConfig + ' (points to ' + $portableApp)) `
+                "Another selected installation must be reported: $($result.Text)"
+            Assert-True ($configBytes -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($checkConfig))) `
+                'The check must not rewrite the VS Code configuration'
+            [IO.File]::WriteAllText($checkConfig, '{"code": ""}')
+            $result = Get-DalftuiCheckResult
+            Assert-True ($result.Status[0] -eq 1 -and $result.Text.Contains('Requires: VS Code')) `
+                "An invalid configuration without VS Code must be reported: $($result.Text)"
+            $global:dalftuiCheckFoundCode = $portableApp
+            $result = Get-DalftuiCheckResult
+            Assert-True ($result.Status[0] -eq 1 -and
+                         $result.Text.Contains('Differs: ' + $checkConfig + ' (invalid VS Code installation)')) `
+                "An invalid configuration that setup would replace must be reported: $($result.Text)"
+            Assert-True ([IO.File]::ReadAllText($checkConfig) -eq '{"code": ""}') 'The check must keep an invalid configuration'
+            # Setup rewrites a configuration that names the same installation in another form.
+            [IO.File]::WriteAllText($checkConfig, (ConvertTo-Json -InputObject @{code = $portable}))
+            $result = Get-DalftuiCheckResult
+            Assert-True ($result.Status[0] -eq 1 -and $result.Text.Contains(
+                    'Differs: ' + $checkConfig + ' (setup rewrites it to name ' + $portableApp + ')')) `
+                "A configuration that setup would rewrite must be reported: $($result.Text)"
+            # VS Code found only through the User or Machine PATH, as setup finds it.
+            [IO.File]::Delete($checkConfig)
+            $result = Get-DalftuiCheckResult
+            Assert-True ($result.Status[0] -eq 1 -and $result.Text.Contains('Missing: ' + $checkConfig)) `
+                "VS Code on the User PATH must be checked like setup configures it: $($result.Text)"
+
+            # Without an installed Python 3.11+, setup's uv would download one; the check stays
+            # offline and reports it instead of failing.
+            $global:dalftuiCheckFoundCode = $null
+            $global:dalftuiCheckUv = $fakeUv
+            $global:dalftuiCheckPythonPath = $null
+            $result = Get-DalftuiCheckResult -Terminal
+            Assert-True ($result.Status[0] -eq 1 -and
+                         $result.Text.Contains('Missing: Python 3.11 or newer (setup downloads it through uv)') -and
+                         -not $result.Text.Contains('Some items could not be checked')) `
+                "A Python that setup would download must be reported as drift: $($result.Text)"
+            Assert-True (($global:dalftuiCheckUvArguments -join ' ') -eq
+                         'python find --offline --no-cache --no-project >=3.11') `
+                "The check must ask uv for an installed Python offline: $global:dalftuiCheckUvArguments"
+            $global:dalftuiCheckPythonPath = $fakePython
+            $global:dalftuiCheckPythonArguments = $null
+            $result = Get-DalftuiCheckResult -Terminal
+            Assert-True ($result.Status[0] -eq 1 -and
+                         $result.Text.Contains('Differs: fake terminal settings (profile defaults)') -and
+                         -not $result.Text.Contains('Missing: Python')) `
+                "The installed Python must check the Terminal settings: $($result.Text)"
+            Assert-True ($global:dalftuiCheckPythonArguments[0] -eq '-B' -and
+                         $global:dalftuiCheckPythonArguments[-1] -eq '--check' -and
+                         $global:dalftuiCheckPythonArguments -notcontains 'run') `
+                "The check must run Python directly, not through uv run: $global:dalftuiCheckPythonArguments"
+            $global:dalftuiCheckUv = $null
+            [IO.File]::Delete($checkConfig)
+            [IO.Directory]::Delete([IO.Path]::GetDirectoryName($checkConfig))
+
+            Assert-Throws { Invoke-DalftuiWindowsSetup -Check -Uninstall -NoTerminal -Checkout $checkout } `
+                '-Check with -Uninstall must be rejected'
+            Assert-Throws { Invoke-DalftuiWindowsSetup -Check -DryRun -NoTerminal -Checkout $checkout } `
+                '-Check with -DryRun must be rejected'
+        }
+    } finally {
+        $env:SystemRoot = $previousSystemRoot
+        Remove-Variable -Scope Global -Name dalftuiCheckFont, dalftuiCheckPython, dalftuiCheckOhMyPosh,
+            dalftuiCheckFoundCode, dalftuiCheckProfiles, dalftuiCheckLines, dalftuiCheckUv,
+            dalftuiCheckUvArguments, dalftuiCheckPythonPath, dalftuiCheckPythonArguments -ErrorAction SilentlyContinue
+    }
+    Assert-True ((Get-DalftuiCheckSnapshot) -eq $checkBefore) 'The check must leave every profile unchanged'
+    Assert-True (@(Get-ChildItem -LiteralPath $checkDirectory -Filter '*.bak').Count -eq 0) 'The check must not create backups'
 
     # Exercise the installed profile -> bin launcher -> profile implementation
     # without SSH or a GUI.

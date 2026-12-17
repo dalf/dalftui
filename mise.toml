@@ -63,6 +63,17 @@ raw_args = true
 env = { PSModulePath = "" }
 run = "{{ vars.powershell }} -NoProfile -ExecutionPolicy Bypass -File ./install.ps1"
 
+[tasks."drift:linux"]
+description = "Report what Linux installation would change, writing nothing (accepts --server, --desktop, --macos, --keyboard)"
+raw_args = true
+run = "./install --check"
+
+[tasks."drift:windows"]
+description = "Report what Windows setup would change, writing nothing (accepts setup's options except -Uninstall and -DryRun)"
+raw_args = true
+env = { PSModulePath = "" }
+run = "{{ vars.powershell }} -NoProfile -ExecutionPolicy Bypass -File ./install.ps1 -Check"
+
 [tasks."uninstall:linux"]
 description = "Remove the Linux configuration that install added (accepts --dry-run)"
 raw_args = true

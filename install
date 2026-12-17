@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Install or uninstall dalftui configuration links and loaders, then reload running tmux and kitty."""
+"""Install or uninstall dalftui configuration links and loaders, then reload running tmux and kitty.
+
+With --check, report what install would change without writing anything: exit status 0 when
+in sync, 1 on drift, 2 when the check cannot run."""
 import argparse
 import os
 import shutil
@@ -8,16 +11,31 @@ import subprocess
 
 sys.dont_write_bytecode = True
 if sys.version_info < (3, 11):  # The setup module needs Python 3.11 to import.
+    # argparse also accepts an abbreviation such as --ch; no other option starts with --c.
+    CHECKING = any(len(argument) > 2 and '--check'.startswith(argument) for argument in sys.argv[1:])
     if sys.platform == 'darwin' and shutil.which('uv'):  # macOS's python3 is 3.9; uv runs a newer one.
-        os.execvp('uv', ['uv', 'run', '--no-project', '--python', '>=3.11', '--script', os.path.abspath(__file__),
-                         *sys.argv[1:]])
-    raise SystemExit('Install failed: Python 3.11 or newer is required'
-                     + (' (macOS: brew install uv, then rerun).' if sys.platform == 'darwin' else '.'))
-from dalftui.linux.setup import azerty_keyboard, dependencies, install, installed_profile, reload_config, uninstall
+        if not CHECKING:
+            os.execvp('uv', ['uv', 'run', '--no-project', '--python', '>=3.11', '--script',
+                             os.path.abspath(__file__), *sys.argv[1:]])
+        # uv run could download a Python and writes its cache; the check only uses one uv already has.
+        FOUND = subprocess.run(['uv', 'python', 'find', '--offline', '--no-cache', '--no-project', '>=3.11'],
+                               capture_output=True, text=True, check=False).stdout.strip()
+        if FOUND:
+            os.execv(FOUND, [FOUND, os.path.abspath(__file__), *sys.argv[1:]])
+    HINT = ('.' if sys.platform != 'darwin' else ' (macOS: brew install uv, then rerun).' if not shutil.which('uv')
+            else '; ./install downloads one through uv, the check does not.')  # Only the check reaches this.
+    if CHECKING:  # Exit status 2: the check could not run.
+        print(f'Check failed: Python 3.11 or newer is required{HINT}', file=sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(f'Install failed: Python 3.11 or newer is required{HINT}')
+from dalftui.linux.setup import (azerty_keyboard, check, dependencies, install, installed_profile, reload_config,
+                                 uninstall)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--check', action='store_true',
+                        help='Report whether this machine matches what install would write, without writing')
     parser.add_argument('--dry-run', action='store_true', help='Show changes without writing files')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--server', dest='profile', action='store_const', const='server',
@@ -32,13 +50,10 @@ def main():
                         help='Desktop mode: keyboard for the kitty tab keys (default: detect it on every run)')
     parser.add_argument('--socket', metavar='PATH', help='Reload this tmux server socket instead of the default one')
     args = parser.parse_args()
+    if args.check:
+        return run_check(parser, args)
     if args.uninstall:
-        try:
-            uninstall(dry_run=args.dry_run)
-        except (OSError, ValueError) as error:
-            print(f'Uninstall failed: {error}', file=sys.stderr)
-            return 1
-        return 0
+        return run_uninstall(args)
     try:
         profile = args.profile or installed_profile()
         dependencies(profile)
@@ -55,6 +70,32 @@ def main():
         print(f'Reload failed: {error}', file=sys.stderr)
         return 1
     return 0
+
+
+def run_uninstall(args):
+    try:
+        uninstall(dry_run=args.dry_run)
+    except (OSError, ValueError) as error:
+        print(f'Uninstall failed: {error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+def run_check(parser, args):
+    """Report drift without writing: 0 in sync, 1 drift, 2 the check could not run."""
+    for flag, value in (('--uninstall', args.uninstall), ('--dry-run', args.dry_run), ('--socket', args.socket)):
+        if value:
+            parser.error(f'argument --check: not allowed with argument {flag}')
+    command = './install' + (f' --{args.profile}' if args.profile else '') + (
+        f' --keyboard {args.keyboard}' if args.keyboard != 'auto' else '')
+    try:
+        profile = args.profile or installed_profile()
+        # A Note: line, which is not an item: like install, check detects the keyboard on each run.
+        azerty = profile == 'desktop' and azerty_keyboard(args.keyboard, label='Note: keyboard')
+        return check(profile=profile, azerty=azerty, command=command)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'Check failed: {error}', file=sys.stderr)
+        return 2
 
 
 if __name__ == '__main__':

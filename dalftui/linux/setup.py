@@ -13,7 +13,8 @@ import tempfile
 import time
 
 # Portable JSONC editing shared with the Windows setup.
-from ..windows.terminal_settings import PROMPT_FONT, removed_vscode_settings, vscode_settings
+from ..windows.terminal_settings import (PROMPT_FONT, VSCODE_SETTINGS, removed_vscode_settings, vscode_differences,
+                                         vscode_settings)
 
 MARKER = '# Managed by dalftui.'
 PROFILE_MARKER = '# dalftui-profile: '
@@ -123,6 +124,10 @@ class Snapshot:
     mode: int = 0o644
 
 
+class RefusedPath(ValueError):
+    """A directory or special file stands where install would write; install refuses to replace it."""
+
+
 def snapshot(path):
     if path.is_symlink():
         return Snapshot('link', os.readlink(path))
@@ -130,8 +135,26 @@ def snapshot(path):
         return None
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f'Refusing to replace a directory or special file: {path}')
+        raise RefusedPath(f'Refusing to replace a directory or special file: {path}')
     return Snapshot('file', path.read_bytes(), stat.S_IMODE(info.st_mode))
+
+
+@dataclass(frozen=True)
+class Planned:
+    """A path install manages: what it holds, what install would make it, and why install refuses to.
+
+    wanted is None when install refuses before it can compute it, such as for a directory in
+    place of ~/.bashrc or a directory that ~/.bashrc links to."""
+    role: str
+    path: Path
+    previous: Snapshot | None
+    wanted: Snapshot | None
+    error: str | None = None
+    edited: bool = False
+
+    @property
+    def changed(self):
+        return self.error is not None or self.previous != self.wanted
 
 
 def write(path, item):
@@ -246,15 +269,15 @@ def keyboard_layout(paths):
     return None
 
 
-def azerty_keyboard(choice='auto', paths=None):
-    """Decide whether kitty gets the AZERTY tab keys, printing what decided it."""
+def azerty_keyboard(choice='auto', paths=None, label='Keyboard:'):
+    """Decide whether kitty gets the AZERTY tab keys, printing what decided it after label."""
     if choice != 'auto':
-        print(f'Keyboard: {choice} (--keyboard)')
+        print(f'{label} {choice} (--keyboard)')
         return choice == 'azerty'
     found = keyboard_layout(paths or Paths.current())
     azerty = bool(found) and found[0] == 'fr' and found[1] in AZERTY_VARIANTS
     name = found and found[0] + (f'+{found[1]}' if found[1] else '')
-    print(f'Keyboard: {"azerty" if azerty else "other"} '
+    print(f'{label} {"azerty" if azerty else "other"} '
           + (f'({name} from {found[2]})' if found else '(no layout found)'))
     return azerty
 
@@ -338,16 +361,23 @@ def vscode_settings_bytes(path):
     return bom + updated.encode()
 
 
-def install_font(dry_run):
-    """Install the Nerd Font used by the prompt and VS Code unless it is present."""
+def font_installed():
+    """Whether the Nerd Font used by the prompt and VS Code is present."""
     if sys.platform == 'darwin':  # Stock macOS has no fc-list; oh-my-posh installs into ~/Library/Fonts.
         for fonts in (Path.home() / 'Library/Fonts', Path('/Library/Fonts')):
             if any(fonts.glob('HackNerdFont-*')):  # Not HackNerdFontMono or HackNerdFontPropo.
-                return
+                return True
     if shutil.which('fc-list'):
         result = subprocess.run(['fc-list', ':', 'family'], capture_output=True, text=True, timeout=30)
         if any(PROMPT_FONT in line.split(',') for line in result.stdout.splitlines()):
-            return
+            return True
+    return False
+
+
+def install_font(dry_run):
+    """Install the Nerd Font used by the prompt and VS Code unless it is present."""
+    if font_installed():
+        return
     if dry_run:
         print(f'Install font: {PROMPT_FONT}')
         return
@@ -393,12 +423,21 @@ def apply(paths, changes, *, dry_run):
     return backup
 
 
-def install(paths=None, repo=None, *, dry_run=False, profile=None, azerty=False):
-    paths = paths or Paths.current()
-    profile = profile or installed_profile(paths)
+def edited_loader(paths, role, previous):
+    """Whether previous is a dalftui loader changed by hand, which install refuses to replace."""
+    known = {'tmux': known_tmux, 'kitty': known_kitty}.get(role)
+    return bool(known and previous and previous.kind == 'file' and previous.value.startswith(MARKER.encode())
+                and previous.value not in known(paths))
+
+
+def plan(paths, repo, profile, azerty):
+    """Compare each path install manages, in install order, with what install would write there.
+
+    Raises ValueError for problems that stop install before it compares anything; a path
+    install would refuse to replace carries the reason in its error instead.
+    """
     if profile not in PROFILES:
         raise ValueError(f'Unknown installation mode: {profile}')
-    repo = Path(repo or REPO).resolve()
     for path in (paths.home_dir, paths.config_dir, paths.state_dir, repo):
         if not path.is_absolute() or any(ord(char) < 32 for char in str(path)):
             raise ValueError('Configuration paths must be absolute and contain no control characters.')
@@ -406,43 +445,70 @@ def install(paths=None, repo=None, *, dry_run=False, profile=None, azerty=False)
         raise ValueError('Keep the checkout outside the managed ~/.config/dalftui link.')
     kitty, tmux = loaders(paths, profile, azerty=azerty)
     desired = [
-        (paths.root, Snapshot('link', str(repo))),
-        (paths.tmux, Snapshot('file', tmux)),
-        (paths.config_dir / 'tmux/shortcuts.py',
+        ('root', paths.root, Snapshot('link', str(repo))),
+        ('tmux', paths.tmux, Snapshot('file', tmux)),
+        ('shortcuts', paths.config_dir / 'tmux/shortcuts.py',
          Snapshot('link', str(paths.root / 'bin/shortcuts.py'))),
     ]
     if profile == 'desktop':
-        desired += [(paths.kitty, Snapshot('file', kitty)),
-                    (paths.kitty_desktop, Snapshot('file', KITTY_DESKTOP))]
+        desired += [('kitty', paths.kitty, Snapshot('file', kitty)),
+                    ('kitty-desktop', paths.kitty_desktop, Snapshot('file', KITTY_DESKTOP))]
     # A symlinked ~/.bashrc or ~/.zshrc is replaced like other managed paths, keeping its content.
     rc, loader_name = (paths.zshrc, 'prompt.zsh') if profile == 'macos' else (paths.bashrc, 'prompt.bash')
-    desired.append((rc, Snapshot('file', rc_with_prompt(paths, snapshot(rc.resolve()), loader_name))))
-    if profile in ('desktop', 'macos') and vscode_present(paths):
-        settings = vscode_settings_bytes(paths.vscode_settings)
-        if settings is not None:
-            desired.append((paths.vscode_settings, Snapshot('file', settings)))
-    local_kitty = paths.config_dir / 'kitty/local.conf'
-    local_tmux = paths.config_dir / 'tmux/local.conf'
-    local_files = [(local_tmux, LOCAL_TMUX)]
-    if profile == 'desktop':
-        local_files.append((local_kitty, LOCAL_KITTY))
-    for path, content in local_files:
-        existing = snapshot(path)
-        if existing is None:
-            desired.append((path, Snapshot('file', content.encode())))
+    refused = {}
 
-    changes = []
-    for path, wanted in desired:
-        previous = snapshot(path)
+    def computed(role, path, wanted):
+        """Add the entry whose wanted content depends on what path holds now."""
+        try:
+            desired.append((role, path, wanted()))
+        except RefusedPath as error:
+            refused[path] = str(error)
+            desired.append((role, path, None))
+
+    computed('rc', rc, lambda: Snapshot('file', rc_with_prompt(paths, snapshot(rc.resolve()), loader_name)))
+    if profile in ('desktop', 'macos') and vscode_present(paths):
+        def vscode_wanted():
+            settings = vscode_settings_bytes(paths.vscode_settings)
+            # Already set: the file, or the link to it, stays as it is.
+            return snapshot(paths.vscode_settings) if settings is None else Snapshot('file', settings)
+        computed('vscode', paths.vscode_settings, vscode_wanted)
+    local_files = [(paths.config_dir / 'tmux/local.conf', LOCAL_TMUX)]
+    if profile == 'desktop':
+        local_files.append((paths.config_dir / 'kitty/local.conf', LOCAL_KITTY))
+    for path, content in local_files:  # Personal files are created once and then kept as they are.
+        computed('local', path,
+                 lambda path=path, content=content: snapshot(path) or Snapshot('file', content.encode()))
+
+    entries = []
+    for role, path, wanted in desired:
+        if wanted is None:
+            entries.append(Planned(role, path, None, None, refused[path]))
+            continue
+        try:
+            previous = snapshot(path)
+        except RefusedPath as error:
+            entries.append(Planned(role, path, None, wanted, str(error)))
+            continue
         if previous and previous.kind == wanted.kind == 'file':
             wanted = replace(wanted, mode=previous.mode)
-        if previous == wanted:
-            continue
-        if (path in (paths.kitty, paths.tmux) and previous and previous.kind == 'file'
-                and previous.value.startswith(MARKER.encode())):
-            if previous.value not in (known_tmux(paths) if path == paths.tmux else known_kitty(paths)):
-                raise ValueError(f'Managed loader was edited: {path}. Move overrides to the local file first.')
-        changes.append((path, previous, wanted))
+        if previous != wanted and edited_loader(paths, role, previous):
+            entries.append(Planned(role, path, previous, wanted, f'Managed loader was edited: {path}. '
+                                   'Move overrides to the local file first.', edited=True))
+        else:
+            entries.append(Planned(role, path, previous, wanted))
+    return entries
+
+
+def install(paths=None, repo=None, *, dry_run=False, profile=None, azerty=False):
+    paths = paths or Paths.current()
+    profile = profile or installed_profile(paths)
+    repo = Path(repo or REPO).resolve()
+    entries = plan(paths, repo, profile, azerty)
+    # Refusals found while computing the wanted content come first, as install always reported them.
+    refusals = sorted((entry for entry in entries if entry.error), key=lambda entry: entry.wanted is not None)
+    if refusals:
+        raise ValueError(refusals[0].error)
+    changes = [(entry.path, entry.previous, entry.wanted) for entry in entries if entry.changed]
     if profile in ('desktop', 'macos'):
         install_font(dry_run)
     if not changes:
@@ -454,11 +520,96 @@ def install(paths=None, repo=None, *, dry_run=False, profile=None, azerty=False)
     print(f'Installed ({profile}): {paths.root} -> {repo}')
     if backup:
         print(f'Original configurations backed up in {backup}')
-    personal = [str(local_tmux)]
+    personal = [str(paths.config_dir / 'tmux/local.conf')]
     if profile == 'desktop':
-        personal.insert(0, str(local_kitty))
+        personal.insert(0, str(paths.config_dir / 'kitty/local.conf'))
     print('Personal settings: ' + ' and '.join(personal))
     return backup
+
+
+def loader_mode(content):
+    for line in content.decode(errors='replace').splitlines():
+        if line.startswith(PROFILE_MARKER):
+            return line[len(PROFILE_MARKER):]
+    return None
+
+
+def vscode_drift(path):
+    """Name the dalftui VS Code values that the settings file does not have."""
+    previous = snapshot(path.resolve())
+    text = previous.value.decode('utf-8-sig') if previous and previous.kind == 'file' else ''
+    return vscode_differences(text, VSCODE_SETTINGS) or 'content differs'
+
+
+def drift(profile, azerty, entry):
+    """Return the status and short reason that check prints for a planned entry."""
+    if not entry.changed:
+        return 'OK', None
+    if entry.edited:
+        return 'Edited', 'changed after install; move overrides to local.conf'
+    if entry.previous is None and not entry.error:
+        return 'Missing', None
+    return 'Differs', difference(profile, azerty, entry)
+
+
+def difference(profile, azerty, entry):
+    """Say briefly why install would replace an existing path."""
+    previous, role = entry.previous, entry.role
+    if entry.error:
+        return 'a directory or special file; install refuses to replace it'
+    if role == 'vscode':
+        return vscode_drift(entry.path)
+    if role == 'rc':
+        target = snapshot(entry.path.resolve())  # Install keeps the content of a linked rc.
+        if PROMPT_MARKER.encode() not in (target.value if target and target.kind == 'file' else b''):
+            return 'prompt block missing'
+    if previous.kind == 'link':
+        return f'links to {previous.value}' + ('' if entry.wanted.kind == 'link' else '; install writes a file')
+    reason = 'content differs'
+    dalftui_file = previous.value.startswith(MARKER.encode())
+    if entry.wanted.kind == 'link':
+        reason = 'not a link'
+    elif role in ('tmux', 'kitty') and not dalftui_file:
+        reason = 'not a dalftui loader'
+    elif role == 'tmux':
+        mode = loader_mode(previous.value)
+        reason = f'mode is {mode}, checking {profile}' if mode else 'older loader without a mode'
+    elif role == 'kitty':
+        reason = 'AZERTY include missing' if azerty else 'AZERTY include present, keyboard is other'
+    elif role == 'kitty-desktop':
+        reason = 'older dalftui launcher' if dalftui_file else 'not the dalftui launcher'
+    return reason
+
+
+def check(paths=None, repo=None, *, profile=None, azerty=False, command='./install'):
+    """Print whether each item matches what install would make it, writing nothing.
+
+    Returns 0 when in sync and 1 on drift. Raises OSError or ValueError when a managed file
+    cannot be read or understood, like install.
+    """
+    paths = paths or Paths.current()
+    profile = profile or installed_profile(paths)
+    repo = Path(repo or REPO).resolve()
+    entries = plan(paths, repo, profile, azerty)
+    report = [(*drift(profile, azerty, entry), str(entry.path)) for entry in entries]
+    try:
+        dependencies(profile)
+        report.insert(0, ('OK', None, 'dependencies'))
+    except RuntimeError as error:
+        report.insert(0, ('Requires', None, str(error)))
+    if profile in ('desktop', 'macos'):
+        report.append(('OK' if font_installed() else 'Missing', None, f'font {PROMPT_FONT}'))
+    for status, reason, item in report:
+        print(f'{status}: {item}' + (f' ({reason})' if reason else ''))
+    count = sum(status != 'OK' for status, _, _ in report)
+    if not count:
+        print(f'In sync with the {profile} installation.')
+        return 0
+    edited = sum(status == 'Edited' for status, _, _ in report)
+    # Install refuses an edited loader, so repairing it comes first.
+    repair = f'repair the edited {"files" if edited > 1 else "file"} first, then ' if edited else ''
+    print(f'{count} item{"s differ" if count > 1 else " differs"}; {repair}run {command} to update.')
+    return 1
 
 
 def original_file(paths, path):

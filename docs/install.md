@@ -423,6 +423,56 @@ Each backup directory contains the original files or symlinks and a
 `manifest.json` mapping them to their original paths. The backup directories are
 private. Backups and Python caches are excluded from Git.
 
+## Check for drift
+
+`--check` reports whether this machine matches what the installer would write,
+and what it would change. It writes nothing: no file, backup or record, no font
+installation, no tmux or kitty reload, and no download.
+
+```sh
+./install --check
+./install --check --desktop --keyboard azerty
+```
+
+The mode defaults to the installed one, and the keyboard is detected in desktop mode,
+as for `./install`; `--server`, `--desktop`, `--macos` and `--keyboard` select others.
+`--check` cannot be combined with `--uninstall`, `--dry-run` or `--socket`.
+
+On Windows:
+
+```powershell
+.\install.cmd -Check
+```
+
+`-ProfilePath`, `-VSCodePath`, `-TerminalSettingsPath` and `-SkipTerminal` work as
+for setup; `-Check` cannot be combined with `-Uninstall` or `-DryRun`.
+
+Each managed item gets one line, `<Status>: <path or item>`, with a short reason
+when it differs:
+
+| Status | Meaning |
+| --- | --- |
+| `OK` | Install would leave it as it is |
+| `Missing` | Install would create it |
+| `Differs` | Install would replace or update it, for example `(links to /other/checkout)` or `(mode is server, checking desktop)` |
+| `Edited` | A dalftui loader or profile block was edited; install refuses to replace it |
+| `Requires` | A dependency is missing |
+
+The personal `local.conf` files are reported only when absent; their content is
+not judged. `Note:` lines give information that is not drift, such as the detected
+keyboard or, on Windows, a Ctrl+Shift+F2 binding of your own that setup keeps. The last line is
+`In sync with the <mode> installation.`, or the number of items that differ and
+the command that updates them, after repairing any `Edited` file first.
+
+Exit status: 0 when in sync, 1 when something differs (including `Edited` and
+`Requires`), and 2 when the check could not run, for example because a settings
+file is unreadable or malformed.
+
+The check never lets uv download Python. When `python3` is older than 3.11, as on
+stock macOS, it uses a Python 3.11+ that uv already has, or exits with 2. On
+Windows, a Python that setup would download is reported as `Missing`, and the
+Terminal and VS Code settings are then not checked.
+
 ## Uninstall
 
 Uninstall removes what the installer created, only while it still holds the

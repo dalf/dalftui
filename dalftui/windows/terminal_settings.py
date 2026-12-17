@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+from typing import NamedTuple
 import uuid
 
 sys.dont_write_bytecode = True
@@ -118,18 +119,29 @@ class ShortcutSkipped(ValueError):
     """The Ctrl+Shift+F2 action was not added; the rest of Terminal setup still applies."""
 
 
-def updated_settings(text, commandline, pwsh=None, skipped=None, record=None):
+def updated_settings(text, commandline, pwsh=None, skipped=None, record=None, changes=None):
     """Return the updated settings. When the shortcut cannot be added, the reason is appended
     to skipped (a list) and the other settings are still updated. record is the
-    default_settings record of this file, updated in place; None means a first run."""
-    text = removed_actions(text)
-    try:
-        text = shortcut_settings(text, commandline)
-    except ShortcutSkipped as reason:
-        if skipped is not None:
-            skipped.append(str(reason))
-    text = default_settings(text, record)
-    return profile_settings(removed_gist_profiles(text), pwsh) if pwsh else text
+    default_settings record of this file, updated in place; None means a first run. The
+    description of each part that changes is appended to changes (a list)."""
+    changes = [] if changes is None else changes
+    steps = [('the old Ctrl+Shift+F3 action', removed_actions),
+             ('the Ctrl+Shift+F2 action', lambda text: shortcut_settings(text, commandline)),
+             ('profile defaults', lambda text: default_settings(text, record))]
+    if pwsh:
+        steps += [("the old setup's PowerShell 7 profiles", removed_gist_profiles),
+                  ('PowerShell 7 profiles', lambda text: profile_settings(text, pwsh))]
+    for description, step in steps:
+        try:
+            updated = step(text)
+        except ShortcutSkipped as reason:
+            if skipped is not None:
+                skipped.append(str(reason))
+            continue
+        if updated != text:
+            changes.append(description)
+        text = updated
+    return text
 
 
 def updated_keys(keys):
@@ -709,22 +721,39 @@ def save(path, original, updated, label):
     return backup
 
 
+class SettingsPlan(NamedTuple):
+    """What setup would do to one Terminal settings file, computed without writing."""
+    original: bytes
+    text: str
+    updated: str
+    skipped: list
+    record: dict
+    record_changed: bool
+    changes: list
+
+
+def planned_settings(path, commandline, pwsh=None):
+    """Return the SettingsPlan of one Terminal settings file; configure and check share it."""
+    original = path.read_bytes()
+    text = original.decode('utf-8-sig')
+    skipped, changes = [], []
+    record = read_record(path)
+    recorded = copy.deepcopy(record)
+    updated = updated_settings(text, commandline, pwsh, skipped, record, changes)
+    return SettingsPlan(original, text, updated, skipped, record, record != recorded, changes)
+
+
 def configure(path, commandline, pwsh=None):
     """Configure one Terminal settings file.
 
     A Ctrl+Shift+F2 binding of the user's own is reported and kept, without failing setup:
     it would otherwise fail on every rerun while the user keeps that binding.
     """
-    original = path.read_bytes()
-    text = original.decode('utf-8-sig')
-    skipped = []
-    record = read_record(path)
-    recorded = copy.deepcopy(record)
-    updated = updated_settings(text, commandline, pwsh, skipped, record)
+    original, text, updated, skipped, record, record_changed, _ = planned_settings(path, commandline, pwsh)
     for reason in skipped:
         print(f'Ctrl+Shift+F2 was not added to {path}: {reason}', file=sys.stderr)
     if updated == text:
-        if record != recorded:
+        if record_changed:
             write_record(path, record)
         print(f'Terminal already configured: {path}')
         return
@@ -773,10 +802,32 @@ def vscode_settings(text, settings=None):
     return text
 
 
-def configure_vscode(path):
+def planned_vscode_settings(path):
+    """Return the VS Code settings bytes (None when absent), their text and the text setup
+    would write; configure_vscode and check share it."""
     original = path.read_bytes() if path.exists() else None
     text = (original or b'').decode('utf-8-sig')
-    updated = vscode_settings(text, WINDOWS_VSCODE_SETTINGS)
+    return original, text, vscode_settings(text, WINDOWS_VSCODE_SETTINGS)
+
+
+def vscode_differences(text, wanted=None):
+    """Describe the effective VS Code values that differ from wanted (WINDOWS_VSCODE_SETTINGS
+    by default); the Linux and Windows checks share it. Like VS Code, the last duplicate wins."""
+    clean = clean_jsonc(text)
+    settings = json.loads(clean) if clean.strip() else {}
+    found = []
+    for key, value in (WINDOWS_VSCODE_SETTINGS if wanted is None else wanted).items():
+        current = settings.get(key, MISSING)
+        name = key.rsplit('.', 1)[-1]
+        if current is MISSING:
+            found.append(f'{name} not set')
+        elif current != value:
+            found.append(f'{name} is {json.dumps(current, ensure_ascii=False)}')
+    return ', '.join(found)
+
+
+def configure_vscode(path):
+    original, text, updated = planned_vscode_settings(path)
     if updated == text:
         print(f'VS Code terminal font already set: {path}')
         return
@@ -788,6 +839,50 @@ def configure_vscode(path):
     else:
         print(f'VS Code backup: {save(path, original, updated, "VS Code")}')
     print(f'VS Code terminal font: {WINDOWS_FONT}, size 12')
+
+
+def check(paths, vscode, commandline, pwsh=None):
+    """Report, writing nothing, whether setup would change each settings file.
+
+    Return 0 when it would change none, 1 when it would change one, and 2 when one could not
+    be checked. Record-only updates and a kept Ctrl+Shift+F2 binding of the user's are not drift.
+    """
+    status = 0
+    if vscode:
+        try:
+            original, text, updated = planned_vscode_settings(vscode)
+            reason = vscode_differences(text) if original is not None and updated != text else ''
+        except (OSError, UnicodeError, ValueError) as error:
+            print(f'Cannot check VS Code settings: {vscode}: {error}', file=sys.stderr)
+            status = 2
+        else:
+            if original is None:
+                print(f'Missing: {vscode}')
+            elif updated != text:
+                print(f'Differs: {vscode}' + (f' ({reason})' if reason else ''))
+            else:
+                print(f'OK: {vscode}')
+            if updated != text:
+                status = max(status, 1)
+    if not pwsh:
+        print('Note: PowerShell 7 not found; its Windows Terminal profiles are not checked.')
+    if not paths:
+        print('Note: Windows Terminal settings not found; Terminal is not checked.')
+    for path in dict.fromkeys(paths):
+        try:
+            plan = planned_settings(path, commandline, pwsh)
+        except (OSError, UnicodeError, ValueError) as error:
+            print(f'Cannot check Terminal settings: {path}: {error}', file=sys.stderr)
+            status = 2
+            continue
+        for reason in plan.skipped:
+            print(f'Note: Ctrl+Shift+F2 is not added to {path}: {reason}')
+        if plan.updated == plan.text:
+            print(f'OK: {path}')
+        else:
+            print(f'Differs: {path} ({", ".join(plan.changes)})')
+            status = max(status, 1)
+    return status
 
 
 def settings_paths(local_app_data):
@@ -812,19 +907,16 @@ def main():
     parser.add_argument('--vscode-settings', type=Path, help='VS Code settings.json to set the terminal font in')
     parser.add_argument('--uninstall', action='store_true', help='Remove the settings that setup added')
     parser.add_argument('--dry-run', action='store_true', help='With --uninstall, show changes without writing files')
+    parser.add_argument('--check', action='store_true',
+                        help='Report what setup would change, writing nothing; exit 1 on drift, 2 on errors')
     args = parser.parse_args()
+    if args.check and (args.uninstall or args.dry_run):
+        parser.error('--check cannot be combined with --uninstall or --dry-run')
     if args.uninstall:
         return uninstall(args.settings or settings_paths(os.environ.get('LOCALAPPDATA', '')),
                          args.vscode_settings, args.dry_run)
     if not args.shell:
         parser.error('--shell is required')
-    status = 0
-    if args.vscode_settings:
-        try:
-            configure_vscode(args.vscode_settings)
-        except (OSError, UnicodeError, ValueError) as error:
-            print(f'VS Code font setup failed: {error}', file=sys.stderr)
-            status = 1
     # Terminal starts this command line itself; cmd.exe never parses it. Like install.cmd,
     # the bypass applies only to this process, so the tab starts under the default
     # Restricted policy too.
@@ -832,9 +924,18 @@ def main():
         args.shell, '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass',
         '-File', str(CHECKOUT_ROOT / 'bin/ssh-tab.ps1')])
     pwsh = subprocess.list2cmdline([args.pwsh]) if args.pwsh else None
+    paths = args.settings or settings_paths(os.environ.get('LOCALAPPDATA', ''))
+    if args.check:
+        return check(paths, args.vscode_settings, commandline, pwsh)
+    status = 0
+    if args.vscode_settings:
+        try:
+            configure_vscode(args.vscode_settings)
+        except (OSError, UnicodeError, ValueError) as error:
+            print(f'VS Code font setup failed: {error}', file=sys.stderr)
+            status = 1
     if not pwsh:
         print('PowerShell 7 not found; Windows Terminal PowerShell 7 profiles were not added.')
-    paths = args.settings or settings_paths(os.environ.get('LOCALAPPDATA', ''))
     if not paths:
         print('Windows Terminal settings not found. Open Terminal once, then rerun setup. For a portable installation use -TerminalSettingsPath PATH. dssh remains available in PowerShell.')
         return status

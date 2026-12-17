@@ -1,4 +1,6 @@
 """Terminal settings tests, runnable on Linux and native Windows."""
+# Setup, uninstall and the read-only check share these fixtures in one suite.
+# pylint: disable=too-many-lines
 import io
 import json
 import os
@@ -962,6 +964,144 @@ class TerminalSetupTests(unittest.TestCase):
                                 capture_output=True, text=True, env={**os.environ, 'LOCALAPPDATA': str(self.root)})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Windows Terminal settings not found', result.stdout)
+
+    def run_cli(self, *arguments, env=None):
+        return subprocess.run([sys.executable, str(ROOT / 'bin/terminal_settings.py'), *arguments],
+                              capture_output=True, text=True, env=env)
+
+    def snapshot(self):
+        return {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in self.root.rglob('*')
+                if path.is_file()}
+
+    def test_check_reports_installed_settings_without_writing(self):
+        self.path.write_text('{\n  // personal\n  "theme": "dark",\n}\n', encoding='utf-8')
+        vscode = self.root / 'vscode.json'
+        files = ('--settings', str(self.path), '--vscode-settings', str(vscode), '--pwsh', 'C:\\pwsh.exe')
+        self.assertEqual(self.run_cli(*SHELL, *files).returncode, 0)
+        before = self.snapshot()
+        result = self.run_cli(*SHELL, *files, '--check')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [f'OK: {vscode}', f'OK: {self.path}'])
+        self.assertEqual(self.snapshot(), before)
+        # configure would write a record even when the settings are unchanged; that is not drift.
+        record = terminal.record_path(self.path)
+        record.unlink()
+        before = self.snapshot()
+        result = self.run_cli(*SHELL, *files, '--check')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(record.exists())
+        self.assertFalse(list(self.root.glob('*.tmp')))
+
+    def test_check_reports_changes_that_install_would_make(self):
+        files = ('--settings', str(self.path), '--pwsh', 'C:\\pwsh.exe')
+        self.path.write_text('{}', encoding='utf-8')
+        self.assertEqual(self.run_cli(*SHELL, *files).returncode, 0)
+        installed = self.settings(self.path.read_text(encoding='utf-8'))
+        # Values chosen after setup are kept by reruns, so they are in sync.
+        changed = json.loads(json.dumps(installed))
+        changed['profiles']['defaults'].update(cursorShape='filledBox', padding='0')
+        self.path.write_text(json.dumps(changed), encoding='utf-8')
+        result = self.run_cli(*SHELL, *files, '--check')
+        self.assertEqual((result.returncode, result.stdout), (0, f'OK: {self.path}\n'), result.stderr)
+        for description, edit in (
+                ('the Ctrl+Shift+F2 action', lambda settings: settings['actions'][0]['command'].update(
+                    commandline='C:\\moved\\bin\\ssh-tab.ps1')),
+                ('profile defaults', lambda settings: settings['profiles']['defaults'].pop('bellStyle')),
+                ('PowerShell 7 profiles', lambda settings: settings['profiles']['list'].pop()),
+                ('the old Ctrl+Shift+F3 action', lambda settings: settings['actions'].append(LEGACY_ACTIONS[1]))):
+            with self.subTest(description=description):
+                settings = json.loads(json.dumps(installed))
+                edit(settings)
+                self.path.write_text(json.dumps(settings), encoding='utf-8')
+                before = self.snapshot()
+                result = self.run_cli(*SHELL, *files, '--check')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, f'Differs: {self.path} ({description})\n')
+                self.assertEqual(self.snapshot(), before)
+        # Without --pwsh, setup neither adds nor checks the PowerShell 7 profiles.
+        self.path.write_text(json.dumps(installed), encoding='utf-8')
+        result = self.run_cli(*SHELL, '--settings', str(self.path), '--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('PowerShell 7 not found', result.stdout)
+
+    def test_check_notes_a_kept_shortcut_binding_without_drift(self):
+        self.path.write_text('{"keybindings": [{"id": "Personal.Action", "keys": "ctrl+shift+f2"}]}',
+                             encoding='utf-8')
+        result = self.run_cli(*SHELL, '--settings', str(self.path), '--check')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f'Differs: {self.path} (profile defaults)', result.stdout)
+        self.assertEqual(self.run_cli(*SHELL, '--settings', str(self.path)).returncode, 0)
+        result = self.run_cli(*SHELL, '--settings', str(self.path), '--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'Note: Ctrl+Shift+F2 is not added to {self.path}: Ctrl+Shift+F2 already has a binding',
+                      result.stdout)
+        self.assertIn(f'OK: {self.path}', result.stdout)
+
+    def test_check_reports_missing_or_different_vscode_settings(self):
+        vscode = self.root / 'Code/User/settings.json'
+        environment = {**os.environ, 'LOCALAPPDATA': str(self.root / 'no terminal')}
+        result = self.run_cli(*SHELL, '--vscode-settings', str(vscode), '--check', env=environment)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f'Missing: {vscode}', result.stdout)
+        self.assertIn('Note: Windows Terminal settings not found; Terminal is not checked.', result.stdout)
+        self.assertFalse(vscode.parent.exists())
+        vscode.parent.mkdir(parents=True)
+        for text, reason in (
+                ('{"terminal.integrated.fontSize": 14} // mine', 'fontFamily not set, fontSize is 14'),
+                ('{"terminal.integrated.fontFamily": "Hack Nerd Font", "terminal.integrated.fontSize": 12}',
+                 'fontFamily is "Hack Nerd Font"'),
+                ('// only a comment', 'fontFamily not set, fontSize not set')):
+            with self.subTest(text=text):
+                vscode.write_text(text, encoding='utf-8')
+                before = self.snapshot()
+                result = self.run_cli(*SHELL, '--vscode-settings', str(vscode), '--check', env=environment)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f'Differs: {vscode} ({reason})', result.stdout)
+                self.assertEqual(self.snapshot(), before)
+        terminal.configure_vscode(vscode)
+        result = self.run_cli(*SHELL, '--vscode-settings', str(vscode), '--check', env=environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'OK: {vscode}', result.stdout)
+
+    def test_check_reports_malformed_settings_as_an_error(self):
+        broken = self.root / 'broken.json'
+        self.path.write_text('{}', encoding='utf-8')
+        vscode = self.root / 'vscode.json'
+        for name, text in (('broken.json', '{"actions": [}'), ('vscode.json', '[]')):
+            with self.subTest(name=name):
+                broken.write_text('{}', encoding='utf-8')
+                vscode.write_text('{}', encoding='utf-8')
+                (self.root / name).write_text(text, encoding='utf-8')
+                before = self.snapshot()
+                result = self.run_cli(*SHELL, '--settings', str(broken), '--settings', str(self.path),
+                                      '--vscode-settings', str(vscode), '--check')
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('Cannot check', result.stderr)
+                # The other files are still checked.
+                self.assertIn(f'Differs: {self.path}', result.stdout)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_check_cli_excludes_uninstall_and_dry_run(self):
+        self.path.write_text('{}', encoding='utf-8')
+        for arguments in (('--uninstall',), ('--dry-run',), ('--uninstall', '--dry-run')):
+            with self.subTest(arguments=arguments):
+                result = self.run_cli(*SHELL, '--settings', str(self.path), '--check', *arguments)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('--check cannot be combined with --uninstall or --dry-run', result.stderr)
+        result = self.run_cli('--settings', str(self.path), '--check')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('--shell is required', result.stderr)
+        self.assertEqual(self.path.read_text(encoding='utf-8'), '{}')
+        self.assertFalse(list(self.root.glob('*.bak')))
+
+    def test_updated_settings_lists_the_parts_that_change(self):
+        changes = []
+        installed = terminal.updated_settings('{}', LAUNCHER, 'pwsh.exe', None, None, changes)
+        self.assertEqual(changes, ['the Ctrl+Shift+F2 action', 'profile defaults', 'PowerShell 7 profiles'])
+        changes = []
+        self.assertEqual(terminal.updated_settings(installed, LAUNCHER, 'pwsh.exe', None, None, changes), installed)
+        self.assertEqual(changes, [])
 
 if __name__ == '__main__':
     unittest.main()

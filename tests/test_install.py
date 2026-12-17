@@ -8,6 +8,7 @@ from importlib.machinery import SourceFileLoader
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import shlex
 import signal
@@ -410,6 +411,15 @@ class FontTests(unittest.TestCase):
                 self.assertEqual(run.call_count, 1)
                 setup.install_font(False)
         self.assertEqual(run.call_args.args[0], ['oh-my-posh', 'font', 'install', 'Hack'])
+
+    def test_detection_alone_only_lists_fonts(self):
+        for families, expected in (('Hack Nerd Font\n', True), ('Hack Nerd Font Mono\n', False)):
+            with self.subTest(families=families), \
+                    patch.object(setup.shutil, 'which', return_value='/usr/bin/fc-list'), \
+                    patch.object(setup.subprocess, 'run', return_value=self.fonts(families)) as run:
+                self.assertIs(setup.font_installed(), expected)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ['fc-list', ':', 'family'])
 
     def test_mac_font_in_library_is_detected_without_fc_list(self):
         with tempfile.TemporaryDirectory() as home:
@@ -1077,6 +1087,338 @@ class UninstallTests(DisposableSetup):
                     with redirect_stdout(io.StringIO()), patch('sys.stderr', io.StringIO()):
                         with self.assertRaises(SystemExit):
                             installer.main()
+
+
+def load_installer():
+    loader = SourceFileLoader('installer_entry', str(ROOT / 'install'))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    return installer
+
+
+class OldPythonTests(unittest.TestCase):
+    """Before Python 3.11, install reruns itself under uv on macOS; the check stays offline."""
+    class Exec(Exception):
+        pass
+
+    def guard(self, platform, flags, found='', uv='/opt/homebrew/bin/uv'):
+        calls = {}
+
+        def execute(name):
+            def run(*args):
+                calls[name] = args
+                raise self.Exec(name)
+            return run
+
+        def find(command, **_):
+            calls['find'] = command
+            return subprocess.CompletedProcess(command, 0 if found else 2, stdout=found + '\n' if found else '')
+
+        stderr = io.StringIO()
+        with patch.object(sys, 'version_info', (3, 9, 6)), patch.object(sys, 'platform', platform), \
+                patch.object(sys, 'argv', ['install', *flags]), patch('sys.stderr', stderr), \
+                patch.object(shutil, 'which', return_value=uv), patch.object(subprocess, 'run', find), \
+                patch.object(os, 'execv', execute('execv')), patch.object(os, 'execvp', execute('execvp')):
+            try:
+                load_installer()
+            except self.Exec:
+                return 'exec', calls, stderr.getvalue()
+            except SystemExit as raised:
+                return raised.code, calls, stderr.getvalue()
+        self.fail('the guard let an old Python import the setup module')
+
+    def test_install_reruns_under_uv_run_unchanged(self):
+        result, calls, _ = self.guard('darwin', ['--server'])
+        self.assertEqual(result, 'exec')
+        self.assertEqual(calls['execvp'][1][:5], ['uv', 'run', '--no-project', '--python', '>=3.11'])
+        self.assertNotIn('find', calls)
+        code, _, _ = self.guard('linux', ['--server'])
+        self.assertEqual(code, 'Install failed: Python 3.11 or newer is required.')
+
+    def test_check_uses_a_python_uv_has_without_downloading(self):
+        for flag in ('--check', '--ch'):
+            with self.subTest(flag=flag):
+                result, calls, _ = self.guard('darwin', [flag, '--server'], found='/uv/python3.12/bin/python3')
+                self.assertEqual(result, 'exec')
+                self.assertNotIn('execvp', calls)
+                self.assertEqual(calls['find'], ['uv', 'python', 'find', '--offline', '--no-cache', '--no-project',
+                                                 '>=3.11'])
+                self.assertEqual(calls['execv'], ('/uv/python3.12/bin/python3', [
+                    '/uv/python3.12/bin/python3', str(ROOT / 'install'), flag, '--server']))
+
+    def test_check_without_a_suitable_python_could_not_run(self):
+        code, calls, error = self.guard('darwin', ['--check'])
+        self.assertEqual(code, 2)
+        self.assertNotIn('execvp', calls)
+        self.assertIn('Check failed: Python 3.11 or newer is required; ./install downloads one', error)
+        code, calls, error = self.guard('linux', ['--check'], uv=None)
+        self.assertEqual((code, calls), (2, {}))
+        self.assertEqual(error, 'Check failed: Python 3.11 or newer is required.\n')
+
+
+class CheckTests(DisposableSetup):
+    """--check compares with what install would write, and never writes."""
+    def setUp(self):
+        super().setUp()
+        self.dependencies = self.start_patch(patch.object(setup, 'dependencies'))
+        self.font_installed = self.start_patch(patch.object(setup, 'font_installed', return_value=True))
+
+    def start_patch(self, patcher):
+        mock = patcher.start()
+        self.addCleanup(patcher.stop)
+        return mock
+
+    def check(self, **kwargs):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            status = setup.check(self.paths, self.repo, **kwargs)
+        return status, output.getvalue().splitlines()
+
+    def tree(self):
+        """Every path outside the checkout, with its type, content, mode and modification time."""
+        result = {}
+        for path in sorted(self.directory.rglob('*')):
+            if path.is_relative_to(self.repo):
+                continue
+            info = path.lstat()
+            content = (os.readlink(path) if path.is_symlink() else
+                       path.read_bytes() if path.is_file() else None)
+            result[path] = (content, info.st_mode, info.st_mtime_ns)
+        return result
+
+    def test_fresh_machine_reports_every_item_missing_without_writing(self):
+        self.font_installed.return_value = False
+        before = self.tree()
+        status, lines = self.check(profile='desktop')
+        self.assertEqual(status, 1)
+        config = self.paths.config_dir
+        self.assertEqual(lines, [
+            'OK: dependencies',
+            f'Missing: {self.paths.root}',
+            f'Missing: {self.paths.tmux}',
+            f'Missing: {config / "tmux/shortcuts.py"}',
+            f'Missing: {self.paths.kitty}',
+            f'Missing: {self.paths.kitty_desktop}',
+            f'Missing: {self.paths.bashrc}',
+            f'Missing: {config / "tmux/local.conf"}',
+            f'Missing: {config / "kitty/local.conf"}',
+            f'Missing: font {setup.PROMPT_FONT}',
+            '9 items differ; run ./install to update.'])
+        self.assertEqual(self.tree(), before)
+        self.assertFalse(self.paths.config_dir.exists())
+        self.assertFalse(self.paths.state_dir.exists())
+        self.install_font.assert_not_called()
+        self.reload_kitty.assert_not_called()
+        self.dependencies.assert_called_once_with('desktop')
+
+    def test_installed_machine_is_in_sync_and_left_untouched(self):
+        self.vscode_present.return_value = True
+        self.install()
+        self.install_font.reset_mock()
+        before = self.tree()
+        status, lines = self.check()
+        self.assertEqual(status, 0)
+        self.assertEqual(lines[-1], 'In sync with the desktop installation.')
+        self.assertTrue(all(line.startswith('OK: ') for line in lines[:-1]), lines)
+        self.assertIn(f'OK: {self.paths.vscode_settings}', lines)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse((self.paths.state_dir / 'dalftui/backups').exists())
+        self.install_font.assert_not_called()
+
+    def test_link_to_another_checkout_reports_its_target(self):
+        self.install()
+        self.paths.root.unlink()
+        self.paths.root.symlink_to('/other/checkout')
+        status, lines = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn(f'Differs: {self.paths.root} (links to /other/checkout)', lines)
+        self.assertEqual(lines[-1], '1 item differs; run ./install to update.')
+        guide = self.paths.config_dir / 'tmux/shortcuts.py'
+        guide.unlink()
+        guide.write_text('print()\n')
+        self.assertIn(f'Differs: {guide} (not a link)', self.check()[1])
+
+    def test_directory_in_place_of_the_link_is_reported_not_raised(self):
+        self.paths.root.mkdir(parents=True)
+        status, lines = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn(f'Differs: {self.paths.root} (a directory or special file; install refuses to replace it)',
+                      lines)
+        with self.assertRaisesRegex(ValueError, 'directory'):
+            self.install()
+
+    def test_directory_at_a_merged_path_is_reported_like_other_refusals(self):
+        """~/.bashrc, a local.conf and the VS Code settings are read to compute what install writes."""
+        self.vscode_present.return_value = True
+        self.install()
+        bashrc_store = self.directory / 'bashrc-directory'
+        bashrc_store.mkdir()
+        refused = [self.paths.config_dir / 'tmux/local.conf', self.paths.vscode_settings]
+        for path in refused:
+            path.unlink()
+            path.mkdir()
+        self.paths.bashrc.unlink()
+        self.paths.bashrc.symlink_to(bashrc_store)
+        status, lines = self.check()
+        self.assertEqual(status, 1)
+        reason = '(a directory or special file; install refuses to replace it)'
+        for path in (self.paths.bashrc, *refused):
+            self.assertIn(f'Differs: {path} {reason}', lines)
+        self.assertIn(f'OK: {self.paths.tmux}', lines)
+        self.assertEqual(lines[-1], '3 items differ; run ./install to update.')
+        with self.assertRaisesRegex(ValueError, f'directory or special file: {re.escape(str(bashrc_store))}$'):
+            self.install()
+
+    def test_edited_kitty_loader_is_reported_and_install_still_refuses(self):
+        self.install()
+        self.paths.kitty.write_text(self.paths.kitty.read_text() + 'font_size 14\n')
+        status, lines = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn(f'Edited: {self.paths.kitty} (changed after install; move overrides to local.conf)', lines)
+        self.assertEqual(lines[-1], '1 item differs; repair the edited file first, then run ./install to update.')
+        self.paths.tmux.write_text(self.paths.tmux.read_text() + 'set -g status off\n')
+        self.assertEqual(self.check()[1][-1],
+                         '2 items differ; repair the edited files first, then run ./install to update.')
+        with self.assertRaisesRegex(ValueError, 'Managed loader was edited'):
+            self.install()
+
+    def test_edited_loader_is_reported_and_install_still_refuses(self):
+        self.install()
+        self.paths.tmux.write_text(self.paths.tmux.read_text() + 'set -g status off\n')
+        status, lines = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn(f'Edited: {self.paths.tmux} (changed after install; move overrides to local.conf)', lines)
+        self.assertEqual(self.check(profile='server')[1][2], lines[2])
+        with self.assertRaisesRegex(ValueError, 'Managed loader was edited'):
+            self.install()
+
+    def test_mode_switch_and_foreign_loaders_are_differences(self):
+        self.install(profile='server')
+        status, lines = self.check()  # The installed mode by default.
+        self.assertEqual(status, 0)
+        self.assertEqual(lines[-1], 'In sync with the server installation.')
+        status, lines = self.check(profile='desktop')
+        self.assertEqual(status, 1)
+        self.assertIn(f'Differs: {self.paths.tmux} (mode is server, checking desktop)', lines)
+        self.assertIn(f'Missing: {self.paths.kitty}', lines)
+        self.paths.tmux.write_bytes(setup.loaders(self.paths, legacy=True)[1])
+        self.assertIn(f'Differs: {self.paths.tmux} (older loader without a mode)', self.check(profile='server')[1])
+        self.paths.tmux.write_text('set -g mouse on\n')
+        self.assertIn(f'Differs: {self.paths.tmux} (not a dalftui loader)', self.check(profile='server')[1])
+
+    def test_missing_prompt_block_and_linked_bashrc(self):
+        self.install()
+        self.paths.bashrc.write_text('alias ll="ls -l"\n')
+        status, lines = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn(f'Differs: {self.paths.bashrc} (prompt block missing)', lines)
+        self.install()
+        store = self.directory / 'bashrc-store'
+        store.write_bytes(self.paths.bashrc.read_bytes())
+        self.paths.bashrc.unlink()
+        self.paths.bashrc.symlink_to(store)
+        self.assertIn(f'Differs: {self.paths.bashrc} (links to {store}; install writes a file)', self.check()[1])
+
+    def test_changed_vscode_font_is_named(self):
+        self.vscode_present.return_value = True
+        self.install()
+        installed = self.paths.vscode_settings.read_bytes()
+        self.paths.vscode_settings.write_bytes(installed.replace(b'": 12', b'": 14'))
+        status, lines = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn(f'Differs: {self.paths.vscode_settings} (fontSize is 14)', lines)
+        self.paths.vscode_settings.write_text('{\n  // mine\n  "terminal.integrated.fontFamily": "Consolas",\n}\n')
+        self.assertIn(f'Differs: {self.paths.vscode_settings} (fontFamily is "Consolas", fontSize not set)',
+                      self.check()[1])
+        self.vscode_present.return_value = False
+        self.assertEqual(self.check()[0], 0)
+
+    def test_keyboard_mismatch_names_the_azerty_include(self):
+        self.install(azerty=False)
+        status, lines = self.check(azerty=True)
+        self.assertEqual(status, 1)
+        self.assertIn(f'Differs: {self.paths.kitty} (AZERTY include missing)', lines)
+        self.install(azerty=True)
+        self.assertEqual(self.check(azerty=True)[0], 0)
+        self.assertIn(f'Differs: {self.paths.kitty} (AZERTY include present, keyboard is other)', self.check()[1])
+
+    def test_personal_files_are_missing_only_when_absent(self):
+        self.install()
+        local_tmux = self.paths.config_dir / 'tmux/local.conf'
+        local_kitty = self.paths.config_dir / 'kitty/local.conf'
+        local_kitty.write_text('font_size 13.0\n')
+        local_tmux.unlink()
+        status, lines = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn(f'Missing: {local_tmux}', lines)
+        self.assertIn(f'OK: {local_kitty}', lines)
+        self.assertFalse(local_tmux.exists())
+
+    def test_missing_font_and_dependencies_are_drift(self):
+        self.install()
+        self.install_font.reset_mock()
+        self.font_installed.return_value = False
+        status, lines = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn(f'Missing: font {setup.PROMPT_FONT}', lines)
+        self.assertNotIn(f'font {setup.PROMPT_FONT}', '\n'.join(self.check(profile='server')[1]))
+        self.font_installed.return_value = True
+        self.dependencies.side_effect = RuntimeError('Install the missing dependencies first: kitty')
+        status, lines = self.check()
+        self.assertEqual(status, 1)
+        self.assertEqual(lines[0], 'Requires: Install the missing dependencies first: kitty')
+        self.assertEqual(lines[-1], '1 item differs; run ./install to update.')
+        self.install_font.assert_not_called()
+
+    def test_check_never_writes_even_when_install_would_back_up_files(self):
+        self.vscode_present.return_value = True
+        self.paths.tmux.write_text('set -g mouse off\n')
+        self.paths.bashrc.write_text('export EDITOR=vi\n')
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.write_text('{}\n')
+        before = self.tree()
+        with patch.object(setup, 'write', side_effect=AssertionError('write called')), \
+                patch.object(setup, 'apply', side_effect=AssertionError('apply called')):
+            status, lines = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn(f'Differs: {self.paths.tmux} (not a dalftui loader)', lines)
+        self.assertIn(f'Differs: {self.paths.bashrc} (prompt block missing)', lines)
+        self.assertEqual(self.tree(), before)
+
+    def test_cli_exit_codes_and_exclusive_options(self):
+        installer = load_installer()
+
+        def main(*flags):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(sys, 'argv', ['install', *flags]), patch.object(setup.Paths, 'current',
+                                                                             return_value=self.paths), \
+                    redirect_stdout(stdout), patch('sys.stderr', stderr):
+                return installer.main(), stdout.getvalue(), stderr.getvalue()
+
+        status, output, _ = main('--check', '--keyboard', 'other')
+        self.assertEqual(status, 1)
+        # Every line is an item, a Note: or the summary, so scripts can parse it by status.
+        self.assertEqual(output.splitlines()[0], 'Note: keyboard other (--keyboard)')
+        self.assertIn('run ./install --keyboard other to update.', output)
+        self.assertFalse(self.paths.config_dir.exists())
+        with redirect_stdout(io.StringIO()):
+            setup.install(self.paths, ROOT, profile='server')
+        self.assertEqual(main('--check')[0], 0)
+        status, output, _ = main('--check', '--desktop', '--keyboard', 'other')
+        self.assertEqual(status, 1)
+        self.assertIn('run ./install --desktop --keyboard other to update.', output)
+        for flags in (['--uninstall'], ['--dry-run'], ['--socket', str(self.directory / 'socket')]):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit) as raised:
+                main('--check', *flags)
+            self.assertEqual(raised.exception.code, 2)
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.write_text('{broken')
+        status, output, error = main('--check', '--desktop', '--keyboard', 'other')
+        self.assertEqual(status, 2)
+        self.assertIn('Check failed: Fix the VS Code settings first', error)
+        self.assertEqual(self.paths.vscode_settings.read_text(), '{broken')
 
 
 if __name__ == '__main__':

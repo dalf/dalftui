@@ -126,18 +126,20 @@ function Read-DalftuiVSCodeConfig([string]$ConfigPath) {
     }
 }
 
+function Get-DalftuiVSCodeConfigBytes([string]$Application) {
+    # The exact bytes setup writes for a resolved Code.exe; setup and the check share them.
+    $json = ConvertTo-Json -Compress -InputObject @{code = $Application}
+    return [Text.UTF8Encoding]::new($false).GetBytes($json + [Environment]::NewLine)
+}
+
 function Write-DalftuiVSCodeConfig([string]$ConfigPath, [string]$Application) {
     $application = Resolve-DalftuiVSCode $Application
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ConfigPath)) | Out-Null
-    $json = ConvertTo-Json -Compress -InputObject @{code = $application}
-    [IO.File]::WriteAllText($ConfigPath, $json + [Environment]::NewLine,
-        [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllBytes($ConfigPath, (Get-DalftuiVSCodeConfigBytes $application))
 }
 
-function Set-DalftuiVSCodeConfiguration([string]$RequestedPath, [string]$ConfigPath) {
-    if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
-        $ConfigPath = Get-DalftuiVSCodeConfigPath
-    }
+function Select-DalftuiVSCode([string]$RequestedPath, [string]$ConfigPath) {
+    # Return the Code.exe that setup configures, or $null, without writing; setup and the check share it.
     $application = $null
     if (-not [string]::IsNullOrWhiteSpace($RequestedPath)) {
         # Convert only explicit Git Bash drive paths, never PATH/config entries
@@ -152,6 +154,14 @@ function Set-DalftuiVSCodeConfiguration([string]$RequestedPath, [string]$ConfigP
         catch { Write-Warning $_.Exception.Message }
         if (-not $application) { $application = Find-DalftuiVSCode }
     }
+    return $application
+}
+
+function Set-DalftuiVSCodeConfiguration([string]$RequestedPath, [string]$ConfigPath) {
+    if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
+        $ConfigPath = Get-DalftuiVSCodeConfigPath
+    }
+    $application = Select-DalftuiVSCode -RequestedPath $RequestedPath -ConfigPath $ConfigPath
     if (-not $application) {
         Write-Warning ("VS Code was not configured. Install VS Code with its code command on " +
             "an absolute PATH entry, or rerun install.cmd with -VSCodePath for a portable installation.")
@@ -213,14 +223,17 @@ function Get-DalftuiProfilePaths([string]$TargetProfile) {
     return $paths | Select-Object -Unique
 }
 
-function Write-DalftuiProfile([string]$Path, [string]$Checkout) {
+function Get-DalftuiProfileUpdate([string]$Path, [string]$Checkout) {
+    # Compute the profile text setup writes, without writing; setup and the check share it.
+    # Malformed is set, and Updated is $null, when the block's markers are incomplete or duplicated.
     $Path = [IO.Path]::GetFullPath($Path)
     $loader = Join-Path $Checkout 'bin/profile.ps1'
     if (-not (Test-Path -LiteralPath $loader -PathType Leaf)) {
         throw "The Windows command loader is missing: $loader"
     }
+    $exists = Test-Path -LiteralPath $Path
     $content = ''
-    if (Test-Path -LiteralPath $Path) {
+    if ($exists) {
         # Detect BOMs (including Windows PowerShell's UTF-16 default). Without a
         # BOM, use the current shell's default encoding to preserve its text.
         $reader = [IO.StreamReader]::new($Path, [Text.Encoding]::Default, $true)
@@ -234,19 +247,35 @@ function Write-DalftuiProfile([string]$Path, [string]$Checkout) {
     $block = $begin + $newline + ". '" + $loader.Replace("'", "''") + "'" + $newline + $end
     $starts = [regex]::Matches($content, '(?m)^# >>> dalftui >>>\r?$')
     $ends = [regex]::Matches($content, '(?m)^# <<< dalftui <<<\r?$')
-    if ($starts.Count -or $ends.Count) {
+    $hasBlock = [bool]($starts.Count -or $ends.Count)
+    $malformed = $false
+    $updated = $null
+    if ($hasBlock) {
         if ($starts.Count -ne 1 -or $ends.Count -ne 1 -or $ends[0].Index -le $starts[0].Index) {
-            throw "The dalftui block in $Path is incomplete or duplicated. Repair its markers before rerunning setup."
+            $malformed = $true
+        } else {
+            $after = $ends[0].Index + $ends[0].Length
+            # Keep the existing end marker's CR as part of its following CRLF.
+            if ($content[$after - 1] -eq "`r") { $after-- }
+            $updated = $content.Substring(0, $starts[0].Index) + $block + $content.Substring($after)
         }
-        $after = $ends[0].Index + $ends[0].Length
-        # Keep the existing end marker's CR as part of its following CRLF.
-        if ($content[$after - 1] -eq "`r") { $after-- }
-        $updated = $content.Substring(0, $starts[0].Index) + $block + $content.Substring($after)
     } else {
         $updated = $content
         if ($updated.Length -and -not $updated.EndsWith("`n")) { $updated += $newline }
         $updated += $block + $newline
     }
+    return [pscustomobject]@{Path = $Path; Exists = $exists; HasBlock = $hasBlock; Malformed = $malformed
+                             Content = $content; Updated = $updated}
+}
+
+function Write-DalftuiProfile([string]$Path, [string]$Checkout) {
+    $update = Get-DalftuiProfileUpdate -Path $Path -Checkout $Checkout
+    $Path = $update.Path
+    if ($update.Malformed) {
+        throw "The dalftui block in $Path is incomplete or duplicated. Repair its markers before rerunning setup."
+    }
+    $content = $update.Content
+    $updated = $update.Updated
     if ($updated -eq $content) {
         Write-Host 'PowerShell profile already configured.'
         return
@@ -293,10 +322,10 @@ function Remove-DalftuiProfile([string]$Path, [switch]$DryRun) {
     Write-Host "Removed the dalftui block from PowerShell profile: $Path"
 }
 
-function Set-DalftuiTerminalShortcut {
-    param([string]$Python, [string[]]$PythonArguments, [string]$Checkout,
-          [string[]]$SettingsPaths, [string]$PowerShell7, [string]$VSCodeSettingsPath,
-          [switch]$Uninstall, [switch]$DryRun)
+function Get-DalftuiTerminalArguments {
+    # The terminal_settings.py arguments that setup, uninstall and the check share.
+    param([string[]]$PythonArguments, [string]$Checkout, [string[]]$SettingsPaths,
+          [string]$PowerShell7, [string]$VSCodeSettingsPath)
     # The Ctrl+Shift+F2 tab uses the same PowerShell version as setup, without personal profiles.
     $shellName = 'powershell.exe'
     if ($PSVersionTable.PSVersion.Major -ge 6) { $shellName = 'pwsh.exe' }
@@ -306,6 +335,15 @@ function Set-DalftuiTerminalShortcut {
     foreach ($path in $SettingsPaths) { $arguments += @('--settings', $path) }
     if ($PowerShell7) { $arguments += @('--pwsh', $PowerShell7) }
     if ($VSCodeSettingsPath) { $arguments += @('--vscode-settings', $VSCodeSettingsPath) }
+    return $arguments
+}
+
+function Set-DalftuiTerminalShortcut {
+    param([string]$Python, [string[]]$PythonArguments, [string]$Checkout,
+          [string[]]$SettingsPaths, [string]$PowerShell7, [string]$VSCodeSettingsPath,
+          [switch]$Uninstall, [switch]$DryRun)
+    $arguments = @(Get-DalftuiTerminalArguments -PythonArguments $PythonArguments -Checkout $Checkout `
+        -SettingsPaths $SettingsPaths -PowerShell7 $PowerShell7 -VSCodeSettingsPath $VSCodeSettingsPath)
     if ($Uninstall) { $arguments += '--uninstall' }
     if ($DryRun) { $arguments += '--dry-run' }
     & $Python @arguments | Out-Host
@@ -409,16 +447,168 @@ function Invoke-DalftuiWindowsUninstall {
     Write-Host 'PowerShell sessions already open keep dssh and Ctrl+B F2/F3 until you open a new session.'
 }
 
+function Write-DalftuiCheckItem([string]$Status, [string]$Item, [string]$Reason) {
+    # Print one check line; return 1 when setup would change the item, else 0.
+    $line = $Status + ': ' + $Item
+    if ($Reason) { $line += ' (' + $Reason + ')' }
+    Write-Host $line
+    if ($Status -eq 'OK') { return 0 }
+    return 1
+}
+
+function Get-DalftuiProfileDifference([string]$Content) {
+    # Describe a well-formed dalftui block that setup would replace.
+    $block = [regex]::Match($Content, "(?m)^# >>> dalftui >>>\r?\n\. '((?:[^'\r\n]|'')*)'\r?\n# <<< dalftui <<<(?:\r?\n|\z)")
+    if ($block.Success) { return 'loads ' + $block.Groups[1].Value.Replace("''", "'") }
+    return 'the dalftui block was edited'
+}
+
+function Invoke-DalftuiWindowsCheck {
+    # Report what setup would change, writing nothing: no file, backup, record, font or
+    # profile load. Return 0 when in sync, 1 when setup would change something or a
+    # dependency is missing, and 2 when some item could not be checked.
+    param([string]$TargetProfile, [string]$Checkout, [switch]$NoTerminal,
+          [string[]]$SettingsPaths, [string]$SelectedVSCodePath)
+    $drift = 0
+    $edited = 0
+    $failed = $false
+    $profilePaths = @(Get-DalftuiProfilePaths -TargetProfile $TargetProfile)
+    $python = $null
+    try { $python = Find-DalftuiPython }
+    catch { $drift += Write-DalftuiCheckItem 'Requires' 'uv' 'scoop install uv, then open a new terminal' }
+    $ssh = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'
+    if (-not (Test-Path -LiteralPath $ssh) -and -not (Find-DalftuiApplication 'ssh')) {
+        $drift += Write-DalftuiCheckItem 'Requires' 'OpenSSH client' 'the Windows optional feature'
+    }
+    # Look where setup looks, with the User and Machine PATH entries, keeping this process's PATH unchanged.
+    $configPath = Get-DalftuiVSCodeConfigPath
+    $terminalPython = $null
+    $previousPath = $env:PATH
+    try {
+        Update-DalftuiProcessPath
+        $ohMyPosh = Find-DalftuiApplication 'oh-my-posh'
+        $pwsh = Find-DalftuiApplication 'pwsh'
+        # Setup warns about an invalid configuration; the lines below report it instead.
+        $vscode = Select-DalftuiVSCode -RequestedPath $SelectedVSCodePath -ConfigPath $configPath 3>$null
+        if ($python -and -not $NoTerminal) {
+            # Setup's uv run downloads a Python when none is installed. The check only uses an
+            # installed one, offline and without uv's cache, and runs it directly.
+            # Continue: Windows PowerShell 5.1 turns redirected native stderr into terminating errors.
+            $found = @(& { $ErrorActionPreference = 'Continue'
+                           & $python.Source python find --offline --no-cache --no-project '>=3.11' 2>$null })
+            if ($LASTEXITCODE -eq 0 -and $found.Count -and -not [string]::IsNullOrWhiteSpace($found[-1])) {
+                $terminalPython = ([string]$found[-1]).Trim()
+            }
+        }
+    } finally { $env:PATH = $previousPath }
+    if (-not $ohMyPosh) {
+        $drift += Write-DalftuiCheckItem 'Requires' 'Oh My Posh' 'winget install JanDeDobbeleer.OhMyPosh'
+    }
+
+    if (-not $vscode) {
+        if ([IO.File]::Exists($configPath)) {
+            $drift += Write-DalftuiCheckItem 'Requires' 'VS Code' `
+                "$configPath names no valid installation; rerun install.cmd with -VSCodePath"
+        } else {
+            Write-Host 'Note: VS Code not found; setup leaves it unconfigured.'
+        }
+    } elseif (-not [IO.File]::Exists($configPath)) {
+        $drift += Write-DalftuiCheckItem 'Missing' $configPath
+    } else {
+        $configured = $null
+        try { $configured = Read-DalftuiVSCodeConfig $configPath } catch { $configured = $null }
+        # Setup rewrites the file whenever its bytes differ, even when it names the same installation.
+        $current = [Convert]::ToBase64String([IO.File]::ReadAllBytes($configPath))
+        $written = [Convert]::ToBase64String((Get-DalftuiVSCodeConfigBytes $vscode))
+        if (-not $configured) {
+            $drift += Write-DalftuiCheckItem 'Differs' $configPath 'invalid VS Code installation'
+        } elseif (-not $configured.Equals($vscode, [StringComparison]::OrdinalIgnoreCase)) {
+            $drift += Write-DalftuiCheckItem 'Differs' $configPath "points to $configured; setup selects $vscode"
+        } elseif ($current -ne $written) {
+            $drift += Write-DalftuiCheckItem 'Differs' $configPath "setup rewrites it to name $vscode"
+        } else {
+            $drift += Write-DalftuiCheckItem 'OK' $configPath
+        }
+    }
+
+    foreach ($profilePath in $profilePaths) {
+        $update = Get-DalftuiProfileUpdate -Path $profilePath -Checkout $Checkout
+        if ($update.Malformed) {
+            $edited++
+            $drift += Write-DalftuiCheckItem 'Edited' $update.Path `
+                'the dalftui block is incomplete or duplicated; repair its markers'
+        } elseif ($update.Updated -eq $update.Content) {
+            $drift += Write-DalftuiCheckItem 'OK' $update.Path
+        } elseif (-not $update.Exists) {
+            $drift += Write-DalftuiCheckItem 'Missing' $update.Path
+        } elseif (-not $update.HasBlock) {
+            $drift += Write-DalftuiCheckItem 'Missing' $update.Path 'no dalftui block'
+        } else {
+            $drift += Write-DalftuiCheckItem 'Differs' $update.Path (Get-DalftuiProfileDifference $update.Content)
+        }
+    }
+
+    $fontStatus = 'Missing'
+    if (Test-DalftuiNerdFont) { $fontStatus = 'OK' }
+    $drift += Write-DalftuiCheckItem $fontStatus 'FiraCode Nerd Font Mono'
+
+    if ($NoTerminal) {
+        Write-Host 'Note: -SkipTerminal; Windows Terminal and VS Code settings are not checked.'
+    } elseif (-not $python) {
+        Write-Host 'Note: Windows Terminal and VS Code settings are not checked without uv.'
+    } elseif (-not $terminalPython) {
+        $drift += Write-DalftuiCheckItem 'Missing' 'Python 3.11 or newer' 'setup downloads it through uv'
+        Write-Host 'Note: Windows Terminal and VS Code settings are not checked until uv has that Python.'
+    } else {
+        $vscodeSettings = $null
+        if ($vscode) { $vscodeSettings = Get-DalftuiVSCodeSettingsPath $vscode }
+        # -B: write no bytecode cache.
+        $arguments = @(Get-DalftuiTerminalArguments -PythonArguments @('-B') `
+            -Checkout $Checkout -SettingsPaths $SettingsPaths -PowerShell7 $pwsh.Source `
+            -VSCodeSettingsPath $vscodeSettings) + '--check'
+        $lines = @(& $terminalPython @arguments)
+        $status = $LASTEXITCODE
+        $terminalDrift = 0
+        foreach ($line in $lines) {
+            Write-Host $line
+            if ([string]$line -match '^(?:Missing|Differs|Edited|Requires): ') { $terminalDrift++ }
+            if ([string]$line -match '^Edited: ') { $edited++ }
+        }
+        if ($status -eq 1 -and -not $terminalDrift) { $terminalDrift = 1 }
+        if ($status -ne 0 -and $status -ne 1) { $failed = $true }
+        $drift += $terminalDrift
+    }
+
+    if ($failed) {
+        Write-Host 'Some items could not be checked; see the messages above.'
+        return 2
+    }
+    if ($drift) {
+        # Setup refuses an edited block, so repairing it comes first.
+        $repair = ''
+        if ($edited) { $repair = 'repair the edited file(s) first, then ' }
+        Write-Host "$drift item(s) differ; ${repair}run .\install.cmd to update."
+        return 1
+    }
+    Write-Host 'In sync with the Windows installation.'
+    return 0
+}
+
 function Invoke-DalftuiWindowsSetup {
     [CmdletBinding()]
     param([string]$TargetProfile,
           [string]$Checkout = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')),
           [switch]$NoTerminal,
           [string[]]$SettingsPaths, [string]$SelectedVSCodePath,
-          [switch]$Uninstall, [switch]$DryRun)
+          [switch]$Uninstall, [switch]$DryRun, [switch]$Check)
     $ErrorActionPreference = 'Stop'
     if (-not (Test-DalftuiWindowsPlatform)) {
         throw 'This setup script targets Windows. On Linux or macOS, use ./install.'
+    }
+    if ($Check) {
+        if ($Uninstall -or $DryRun) { throw '-Check cannot be combined with -Uninstall or -DryRun.' }
+        return Invoke-DalftuiWindowsCheck -TargetProfile $TargetProfile -Checkout $Checkout `
+            -NoTerminal:$NoTerminal -SettingsPaths $SettingsPaths -SelectedVSCodePath $SelectedVSCodePath
     }
     if ($Uninstall) {
         Invoke-DalftuiWindowsUninstall -TargetProfile $TargetProfile -Checkout $Checkout `

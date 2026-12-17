@@ -448,6 +448,11 @@ steps, with a new PowerShell session still needed on Windows. For remote editor
 integration, keep desktop and server installations compatible and reconnect
 after updates; Git revisions do not have to be identical.
 
+To see whether a machine still matches what the installer would write, without
+changing anything, run `./install --check` (or `.\install.cmd -Check`). It exits
+with 0 when in sync and 1 when something differs. Details:
+[Check for drift](docs/install.md#check-for-drift).
+
 ## Uninstall
 
 Uninstall removes what the installer created and backs up every file it
