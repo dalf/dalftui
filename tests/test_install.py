@@ -1407,6 +1407,18 @@ class OldPythonTests(unittest.TestCase):
                 self.assertEqual(calls['execv'], ('/uv/python3.12/bin/python3', [
                     '/uv/python3.12/bin/python3', str(ROOT / 'install'), flag, '--server']))
 
+    def test_a_dry_run_uses_a_python_uv_has_without_downloading(self):
+        for flags in (['--dry-run'], ['--uninstall', '--dr']):
+            with self.subTest(flags=flags):
+                result, calls, _ = self.guard('darwin', flags, found='/uv/python3.12/bin/python3')
+                self.assertEqual(result, 'exec')
+                self.assertNotIn('execvp', calls)
+                self.assertEqual(calls['execv'][1][2:], flags)
+        code, calls, _ = self.guard('darwin', ['--uninstall', '--dry-run'])
+        self.assertNotIn('execvp', calls)
+        self.assertEqual(code, 'Uninstall failed: Python 3.11 or newer is required; '
+                               './install downloads one through uv, a dry run does not.')
+
     def test_check_without_a_suitable_python_could_not_run(self):
         code, calls, error = self.guard('darwin', ['--check'])
         self.assertEqual(code, 2)
@@ -1672,6 +1684,14 @@ class CheckTests(DisposableSetup):
             with self.subTest(flags=flags), self.assertRaises(SystemExit) as raised:
                 main('--check', *flags)
             self.assertEqual(raised.exception.code, 2)
+        socket = str(self.directory / 'socket')
+        for flags in (['--uninstall', '--socket', socket], ['--uninstall', '--keyboard', 'azerty'],
+                      ['--uninstall', '--dry-run', '--keyboard', 'other']):
+            before = sorted(self.directory.rglob('*'))
+            with self.subTest(flags=flags), self.assertRaises(SystemExit) as raised:
+                main(*flags)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertEqual(sorted(self.directory.rglob('*')), before)
         self.vscode_present.return_value = True
         self.paths.vscode_settings.parent.mkdir(parents=True)
         self.paths.vscode_settings.write_text('{broken')

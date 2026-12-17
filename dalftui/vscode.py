@@ -473,6 +473,8 @@ def main():
     parser.add_argument('--client', type=int)
     parser.add_argument('--client-tty')
     args = parser.parse_args()
+    if not (args.folder if args.pane is None else args.pane):
+        parser.error('--pane and --folder require a value')
     if args.pane and args.client is None:
         parser.error('--client is required with --pane')
     try:

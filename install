@@ -11,23 +11,26 @@ import subprocess
 
 sys.dont_write_bytecode = True
 if sys.version_info < (3, 11):  # The setup module needs Python 3.11 to import.
-    # argparse also accepts an abbreviation such as --ch; no other option starts with --c.
+    # argparse also accepts an abbreviation such as --ch or --dr; no other option starts with --c or --dr.
     CHECKING = any(len(argument) > 2 and '--check'.startswith(argument) for argument in sys.argv[1:])
+    DRY_RUN = any(len(argument) > 3 and '--dry-run'.startswith(argument) for argument in sys.argv[1:])
     if sys.platform == 'darwin' and shutil.which('uv'):  # macOS's python3 is 3.9; uv runs a newer one.
-        if not CHECKING:
+        if not CHECKING and not DRY_RUN:
             os.execvp('uv', ['uv', 'run', '--no-project', '--python', '>=3.11', '--script',
                              os.path.abspath(__file__), *sys.argv[1:]])
-        # uv run could download a Python and writes its cache; the check only uses one uv already has.
+        # uv run could download a Python and writes its cache; the check and dry runs only use one uv
+        # already has.
         FOUND = subprocess.run(['uv', 'python', 'find', '--offline', '--no-cache', '--no-project', '>=3.11'],
                                capture_output=True, text=True, check=False).stdout.strip()
         if FOUND:
             os.execv(FOUND, [FOUND, os.path.abspath(__file__), *sys.argv[1:]])
     HINT = ('.' if sys.platform != 'darwin' else ' (macOS: brew install uv, then rerun).' if not shutil.which('uv')
-            else '; ./install downloads one through uv, the check does not.')  # Only the check reaches this.
+            else f'; ./install downloads one through uv, {"the check" if CHECKING else "a dry run"} does not.')
     if CHECKING:  # Exit status 2: the check could not run.
         print(f'Check failed: Python 3.11 or newer is required{HINT}', file=sys.stderr)
         raise SystemExit(2)
-    raise SystemExit(f'Install failed: Python 3.11 or newer is required{HINT}')
+    raise SystemExit(f'{"Uninstall" if "--uninstall" in sys.argv else "Install"} failed: '
+                     f'Python 3.11 or newer is required{HINT}')
 from dalftui.linux.setup import (azerty_keyboard, check, dependencies, install, installed_profile, reload_config,
                                  uninstall)
 
@@ -52,6 +55,10 @@ def main():
     args = parser.parse_args()
     if args.check:
         return run_check(parser, args)
+    # Uninstall reloads nothing and writes no kitty keys, as it selects no mode.
+    for flag, value in (('--socket', args.socket), ('--keyboard', args.keyboard != 'auto')):
+        if value and args.uninstall:
+            parser.error(f'argument --uninstall: not allowed with argument {flag}')
     if args.uninstall:
         return run_uninstall(args)
     try:

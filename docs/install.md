@@ -501,6 +501,7 @@ Installations made before the VS Code record have their values recorded by the n
 `./install`; until then uninstall removes `Hack Nerd Font` and `12` as before, and the
 earlier values are in the backups. Fonts, Oh My Posh, the backups, and the checkout are
 kept. Running tmux and kitty keep their current configuration until restarted.
+`--uninstall` cannot be combined with a mode, `--keyboard` or `--socket`.
 
 On Windows:
 

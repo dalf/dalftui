@@ -1064,6 +1064,16 @@ class TerminalSetupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f'OK: {vscode}', result.stdout)
 
+    def test_dry_run_without_uninstall_is_rejected_before_writing(self):
+        self.path.write_text('{}', encoding='utf-8')
+        vscode = self.root / 'vscode.json'
+        vscode.write_text('{}', encoding='utf-8')
+        before = self.snapshot()
+        result = self.run_cli(*SHELL, '--settings', str(self.path), '--vscode-settings', str(vscode), '--dry-run')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('--dry-run is supported with --uninstall only', result.stderr)
+        self.assertEqual(self.snapshot(), before)
+
     def test_check_reports_malformed_settings_as_an_error(self):
         broken = self.root / 'broken.json'
         self.path.write_text('{}', encoding='utf-8')

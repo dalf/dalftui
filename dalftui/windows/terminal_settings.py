@@ -912,6 +912,8 @@ def main():
     args = parser.parse_args()
     if args.check and (args.uninstall or args.dry_run):
         parser.error('--check cannot be combined with --uninstall or --dry-run')
+    if args.dry_run and not args.uninstall:  # Setup has no dry run; it would write the settings.
+        parser.error('--dry-run is supported with --uninstall only')
     if args.uninstall:
         return uninstall(args.settings or settings_paths(os.environ.get('LOCALAPPDATA', '')),
                          args.vscode_settings, args.dry_run)

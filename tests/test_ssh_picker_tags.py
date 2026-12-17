@@ -217,7 +217,7 @@ class DesktopPickerTests(unittest.TestCase):
                     self.assertEqual(picker.main(), 0)
                 hosts.assert_called_once_with()
                 if key == '\n':
-                    window.assert_called_once_with('server', '', None)
+                    window.assert_called_once_with('server', '', None, None)
                 else:
                     window.assert_not_called()
 

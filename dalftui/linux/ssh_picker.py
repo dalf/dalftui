@@ -161,7 +161,12 @@ def open_mac_window(command, app):
         raise RuntimeError(result.stderr.strip() or f'Could not open {app}')
 
 
-def open_window(host, terminal_type='', client_pid=None):
+def bridge_arguments(bridge):
+    """Forward the editor bridge transport to the ssh_picker.py that connects."""
+    return ['--bridge', bridge] if bridge else []
+
+
+def open_window(host, terminal_type='', client_pid=None, bridge=None):
     from .. import ssh
     from ..host_picker import HostAction
 
@@ -169,7 +174,7 @@ def open_window(host, terminal_type='', client_pid=None):
     if isinstance(selection, HostAction):
         host = selection.host
     command = [sys.executable, str(ssh.CHECKOUT_ROOT / 'bin/ssh_picker.py'), '--connect', host,
-               *ssh.action_arguments(selection)]
+               *ssh.action_arguments(selection), *bridge_arguments(bridge)]
     if sys.platform == 'darwin':
         # tmux reports iTerm2's XTVERSION reply; Terminal.app sends none.
         open_mac_window(command, 'iTerm' if terminal_type.startswith('iTerm2') else 'Terminal')
@@ -180,11 +185,11 @@ def open_window(host, terminal_type='', client_pid=None):
     launch_kitty_tab(command, client_pid)
 
 
-def open_picker_tab(client_pid, *, refresh=False):
+def open_picker_tab(client_pid, *, refresh=False, bridge=None):
     """Ctrl+B F2: pick in a new kitty tab, which connects there or closes on Esc."""
     from .. import ssh
 
-    command = [sys.executable, str(ssh.CHECKOUT_ROOT / 'bin/ssh_picker.py'), '--pick']
+    command = [sys.executable, str(ssh.CHECKOUT_ROOT / 'bin/ssh_picker.py'), '--pick', *bridge_arguments(bridge)]
     launch_kitty_tab([*command, '--refresh-hosts'] if refresh else command, client_pid)
 
 
@@ -209,7 +214,7 @@ def launch_kitty_tab(command, client_pid):
         raise RuntimeError(result.stderr.strip() or 'Could not open a kitty tab')
 
 
-def run_picker(parser, *, refresh=False, terminal_type='', client_pid=None):
+def run_picker(parser, *, refresh=False, terminal_type='', client_pid=None, bridge=None):
     from .. import ssh
 
     if curses is None:
@@ -218,7 +223,7 @@ def run_picker(parser, *, refresh=False, terminal_type='', client_pid=None):
         hosts = ssh.target_hosts(refresh=True) if refresh else ssh.target_hosts()
         host = curses.wrapper(pick, hosts)
         if host:
-            open_window(host, terminal_type, client_pid)
+            open_window(host, terminal_type, client_pid, bridge)
     except (OSError, RuntimeError, curses.error) as error:
         print(f'Could not open SSH window: {error}', file=sys.stderr)
         try:

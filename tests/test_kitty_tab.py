@@ -77,6 +77,15 @@ class KittyTabTests(unittest.TestCase):
                                  ['@', '--to', KITTY['KITTY_LISTEN_ON'], 'launch', '--type=tab',
                                   '--match', 'window_id:7', '--', *picker_command(), *extra])
 
+    def test_the_bridge_transport_reaches_the_picker_that_connects(self):
+        pid = self.client(dict(os.environ, **KITTY))
+        ssh_picker.open_picker_tab(pid, bridge='tcp')
+        command = json.loads(self.record.read_text())
+        self.assertEqual(command[command.index('--pick'):], ['--pick', '--bridge', 'tcp'])
+        ssh_picker.open_window('prod', client_pid=pid, bridge='tcp')
+        command = json.loads(self.record.read_text())
+        self.assertEqual(command[command.index('--connect'):], ['--connect', 'prod', '--bridge', 'tcp'])
+
     def test_new_tab_errors_show_on_the_pressing_tmux_client(self):
         from dalftui import ssh  # pylint: disable=import-outside-toplevel
         from dalftui.linux import tmux_editor  # pylint: disable=import-outside-toplevel

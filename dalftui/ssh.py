@@ -769,11 +769,11 @@ def connect(host, transport=None, *, mode='normal', check=None):
     return connection.run()
 
 
-def open_picker_tab(client_pid, client_tty, *, refresh=False):
+def open_picker_tab(client_pid, client_tty, *, refresh=False, bridge=None):
     """Linux Ctrl+B F2: open a kitty tab that picks a host; return an exit status."""
     from .linux import ssh_picker, tmux_editor
     try:
-        ssh_picker.open_picker_tab(client_pid, refresh=refresh)
+        ssh_picker.open_picker_tab(client_pid, refresh=refresh, bridge=bridge)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         message = f'SSH picker: {error}'
         if not client_tty:
@@ -812,6 +812,8 @@ def main():
     args = parser.parse_args()
     if sys.version_info < (3, 11):
         parser.error('Python 3.11 or newer is required.')
+    if args.connect is not None and not args.connect.strip():
+        parser.error('--connect requires a host')
     if args.connect and args.refresh_hosts:
         parser.error('--refresh-hosts cannot be used with --connect')
     if (args.plain or args.ops or args.check is not None) and not args.connect:
@@ -845,11 +847,11 @@ def main():
                     pass
             return 1
     if args.new_tab:  # Linux only, and never with --pick.
-        status = open_picker_tab(args.client_pid, args.client_tty, **refresh_options)
+        status = open_picker_tab(args.client_pid, args.client_tty, bridge=args.bridge, **refresh_options)
     else:
         from .linux import ssh_picker
         status = ssh_picker.run_picker(parser, **refresh_options, terminal_type=args.terminal_type,
-                                       client_pid=args.client_pid)
+                                       client_pid=args.client_pid, bridge=args.bridge)
     return status
 
 
