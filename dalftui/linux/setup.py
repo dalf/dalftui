@@ -13,8 +13,8 @@ import tempfile
 import time
 
 # Portable JSONC editing shared with the Windows setup.
-from ..windows.terminal_settings import (PROMPT_FONT, VSCODE_SETTINGS, removed_vscode_settings, vscode_differences,
-                                         vscode_settings)
+from ..windows.terminal_settings import (MISSING, PROMPT_FONT, VSCODE_SETTINGS, clean_jsonc, removed_vscode_settings,
+                                         vscode_differences, vscode_settings)
 
 MARKER = '# Managed by dalftui.'
 PROFILE_MARKER = '# dalftui-profile: '
@@ -22,6 +22,7 @@ PROFILES = ('desktop', 'server', 'macos')
 # kitty is not used on macOS; a new Mac installation uses Terminal.app or iTerm2.
 DEFAULT_PROFILE = 'macos' if sys.platform == 'darwin' else 'desktop'
 PROMPT_MARKER = '# dalftui: Oh My Posh prompt'
+VSCODE_RECORD_VERSION = 1
 # French variants with the AZERTY digit row; not bepo, ergol, afnor, dvorak, mac or Belgian be.
 AZERTY_VARIANTS = ('', 'oss', 'oss_latin9', 'oss_nodeadkeys', 'latin9', 'latin9_nodeadkeys', 'nodeadkeys', 'azerty')
 SYSTEM_KEYBOARD = Path('/etc/default/keyboard')
@@ -370,6 +371,91 @@ def vscode_settings_bytes(path):
     return bom + updated.encode()
 
 
+def vscode_record_path(paths):
+    return paths.state_dir / 'dalftui/vscode.json'
+
+
+def effective_vscode(path):
+    """Return the VS Code settings path holds, or links to, as VS Code reads them: the last duplicate wins."""
+    item = snapshot(path.resolve())
+    clean = clean_jsonc(item.value.decode('utf-8-sig')) if item and item.kind == 'file' else ''
+    settings = json.loads(clean) if clean.strip() else {}
+    return settings if isinstance(settings, dict) else {}
+
+
+def vscode_record(paths):
+    """Return the record install keeps of the VS Code values it set, or None without a readable one.
+
+    It maps each settings path to its keys, and each key to {'written': value} plus 'previous'
+    when install replaced a value. A record without this settings path says install set nothing there."""
+    path = vscode_record_path(paths)
+    try:
+        record = json.loads(path.read_text())
+        files = record['files']
+        if record['version'] != VSCODE_RECORD_VERSION or not all(
+                isinstance(entry, dict) and 'written' in entry and key in VSCODE_SETTINGS
+                for keys in files.values() for key, entry in keys.items()):
+            raise ValueError('not a VS Code record')
+        return files
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        print(f'Ignoring an unreadable VS Code record: {path}')
+        return None
+
+
+def record_change(paths, files):
+    """Return the change that writes files as the VS Code record, or removes it when files is None."""
+    path = vscode_record_path(paths)
+    previous = snapshot(path)
+    if files is None:
+        return previous and (path, previous, None)
+    content = json.dumps({'version': VSCODE_RECORD_VERSION, 'files': files}, indent=2) + '\n'
+    wanted = Snapshot('file', content.encode(), 0o600)
+    return previous != wanted and (path, previous, wanted)
+
+
+def installed_keys(paths, recorded, adopt):
+    """Return the record entries for the VS Code values install is about to set and what they replace.
+
+    A value already set is the user's unless install recorded it, or adopt says an installation
+    from before records set it. A recorded value install set again keeps what it first replaced."""
+    recorded = (recorded or {}).get(str(paths.vscode_settings), {})
+    before = effective_vscode(paths.vscode_settings)
+    keys = {}
+    for key, value in VSCODE_SETTINGS.items():
+        current = before.get(key, MISSING)
+        if key in recorded and current == recorded[key]['written']:
+            keys[key] = recorded[key] | {'written': value}
+        elif current != value:
+            keys[key] = {'written': value} | ({} if current is MISSING else {'previous': current})
+        elif adopt:
+            keys[key] = {'written': value}
+    return keys
+
+
+def installed_before(paths):
+    """Whether a dalftui loader, edited or not, or a ~/.config/dalftui link to a checkout shows an installation."""
+    return has_loader(paths) or (paths.root.is_symlink() and dalftui_checkout(paths.root))
+
+
+def has_loader(paths):
+    """Whether ~/.tmux.conf or kitty.conf is a dalftui loader, edited or not."""
+    for path in (paths.tmux, paths.kitty):
+        try:
+            item = snapshot(path)
+        except RefusedPath:
+            continue
+        if item and item.kind == 'file' and item.value.startswith(MARKER.encode()):
+            return True
+    return False
+
+
+def dalftui_checkout(path):
+    """Whether path is, or links to, a dalftui checkout; config/tmux.conf and install date from the first one."""
+    return (path / 'config/tmux.conf').is_file() and (path / 'install').is_file()
+
+
 def font_installed():
     """Whether the Nerd Font used by the prompt and VS Code is present."""
     if sys.platform == 'darwin':  # Stock macOS has no fc-list; oh-my-posh installs into ~/Library/Fonts.
@@ -393,8 +479,10 @@ def install_font(dry_run):
     subprocess.run(['oh-my-posh', 'font', 'install', 'Hack'], check=True, timeout=300)
 
 
-def apply(paths, changes, *, dry_run):
-    """Back up, then write or remove (wanted None) each path; roll back on failure."""
+def apply(paths, changes, *, dry_run, operation):
+    """Back up, then write or remove (wanted None) each path; roll back on failure.
+
+    operation, 'install' or 'uninstall', is recorded with each backup for original_file."""
     if dry_run:
         for path, previous, wanted in changes:
             action = 'Create' if not previous else 'Back up and ' + ('remove' if wanted is None else 'replace')
@@ -411,7 +499,8 @@ def apply(paths, changes, *, dry_run):
             if previous is not None:
                 filename = f'{index:02d}-{path.name}'
                 write(backup / filename, previous)
-                records.append({'original': str(path), 'backup': filename, 'kind': previous.kind})
+                records.append({'original': str(path), 'backup': filename, 'kind': previous.kind,
+                                'operation': operation})
         (backup / 'manifest.json').write_text(json.dumps(records, indent=2) + '\n')
 
     written = []
@@ -428,6 +517,10 @@ def apply(paths, changes, *, dry_run):
                 path.unlink(missing_ok=True)
             else:
                 write(path, previous)
+        if backup:  # A rolled-back uninstall did not end the install cycle original_file looks within.
+            for record in records:
+                record['operation'] = f'rolled-back {operation}'
+            (backup / 'manifest.json').write_text(json.dumps(records, indent=2) + '\n')
         raise
     return backup
 
@@ -526,12 +619,21 @@ def install(paths=None, repo=None, *, dry_run=False, profile=None, azerty=False)
     if refusals:
         raise ValueError(refusals[0].error)
     changes = [(entry.path, entry.previous, entry.wanted) for entry in entries if entry.changed]
+    # Every installation keeps a record, so values matching dalftui's are later known to be the user's;
+    # only an installation from before records, without VS Code now, leaves uninstall matching them.
+    recorded, adopt = vscode_record(paths), installed_before(paths)
+    files = dict(recorded or {})
+    if any(entry.role == 'vscode' for entry in entries):
+        files[str(paths.vscode_settings)] = installed_keys(paths, recorded, adopt=recorded is None and adopt)
+    change = record_change(paths, None if recorded is None and adopt and not files else files)
+    if change:
+        changes.append(change)
     if profile in ('desktop', 'macos'):
         install_font(dry_run)
     if not changes:
         print('Already installed; personal overrides preserved.')
         return None
-    backup = apply(paths, changes, dry_run=dry_run)
+    backup = apply(paths, changes, dry_run=dry_run, operation='install')
     if dry_run:
         return None
     print(f'Installed ({profile}): {paths.root} -> {repo}')
@@ -630,26 +732,84 @@ def check(paths=None, repo=None, *, profile=None, azerty=False, command='./insta
 
 
 def original_file(paths, path):
-    """Return the newest backup of path that dalftui did not generate, and its location."""
-    found = None
+    """Return the newest backup of path that dalftui did not generate, and its location.
+
+    Only backups made since the last uninstall count: an earlier cycle's file was already put back,
+    and what happened to it later is the user's. Manifests from before operations were recorded
+    give no such limit."""
     manifests = (paths.state_dir / 'dalftui/backups').glob('*/manifest.json')
-    for manifest in sorted(manifests, key=lambda item: item.parent.name.zfill(32)):
+    for manifest in sorted(manifests, key=lambda item: item.parent.name.zfill(32), reverse=True):
         try:
-            for record in json.loads(manifest.read_text()):
-                saved = manifest.parent / record['backup']
-                if record['original'] == str(path):
-                    item = snapshot(saved)  # dalftui never links a loader, so a link is the user's.
-                    if item and (item.kind == 'link' or not item.value.startswith(MARKER.encode())):
-                        found = item, saved
-        except (OSError, ValueError, KeyError, TypeError):
+            for record in reversed(json.loads(manifest.read_text())):
+                if record['original'] != str(path):
+                    continue
+                if record.get('operation') == 'uninstall':
+                    return None
+                name = record['backup']
+                if name in ('', '.', '..') or '/' in name:
+                    continue  # A backup is always a file in its own directory.
+                item = snapshot(manifest.parent / name)  # dalftui never links a loader, so a link is the user's.
+                if item and (item.kind == 'link' or not item.value.startswith(MARKER.encode())):
+                    return item, manifest.parent / name
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue  # An unreadable manifest only means nothing is restored from it.
-    return found
+    return None
+
+
+def uninstall_vscode_text(text, keys, installed):
+    """Restore or remove the VS Code values install set that still hold what it wrote.
+
+    keys is None without a record: the dalftui values then count as install's only when an
+    installation is evident."""
+    if keys is None:
+        return removed_vscode_settings(text) if installed else text
+    for key, entry in keys.items():
+        clean = clean_jsonc(text)
+        settings = json.loads(clean) if clean.strip() else {}
+        if not isinstance(settings, dict):
+            raise ValueError('VS Code settings must be a JSON object.')
+        if settings.get(key, MISSING) != entry['written']:
+            continue  # Changed since install: the value is the user's.
+        if 'previous' in entry:
+            text = vscode_settings(text, {key: entry['previous']})
+        else:
+            text = removed_vscode_settings(text, {key: (entry['written'],)})
+    return text
+
+
+def uninstalled_vscode(paths, installed, kept):
+    """Return the changes that undo install's VS Code values and update its record, and notes.
+
+    The record stays while kept says an edited loader keeps the installation, so values matching
+    dalftui's are still known to be the user's."""
+    changes, notes = [], []
+    recorded = vscode_record(paths)
+    keys = None if recorded is None else recorded.get(str(paths.vscode_settings), {})
+    previous = snapshot(paths.vscode_settings)
+    if previous and previous.kind == 'file':
+        bom = b'\xef\xbb\xbf' if previous.value.startswith(b'\xef\xbb\xbf') else b''
+        try:
+            content = bom + uninstall_vscode_text(previous.value.decode('utf-8-sig'), keys, installed).encode()
+        except ValueError as error:
+            raise ValueError(f'Fix the VS Code settings first: {paths.vscode_settings}: {error}') from error
+        if content != previous.value:
+            changes.append((paths.vscode_settings, previous, replace(previous, value=content)))
+            if keys is None:  # Recorded earlier values are restored; unrecorded ones are only in backups.
+                notes.append('Earlier VS Code font settings, if any, are backed up in '
+                             f'{paths.state_dir / "dalftui/backups"}')
+    files = {path: entry for path, entry in (recorded or {}).items() if path != str(paths.vscode_settings)}
+    change = record_change(paths, files if files or kept else None)
+    if change:
+        changes.append(change)
+    return changes, notes
 
 
 def uninstall(paths=None, *, dry_run=False):
     """Remove what install created while it is unchanged; keep personal files and backups."""
     paths = paths or Paths.current()
     changes, notes, edited = [], [], False
+    # Without a loader or a link to a checkout, values that merely match dalftui's are the user's.
+    installed = installed_before(paths)
     for path, known in ((paths.tmux, known_tmux(paths)), (paths.kitty, known_kitty(paths))):
         previous = snapshot(path)
         if not previous or previous.kind != 'file' or not previous.value.startswith(MARKER.encode()):
@@ -683,28 +843,22 @@ def uninstall(paths=None, *, dry_run=False):
                 changes.append((rc, previous, replace(previous, value=content)))
             if PROMPT_MARKER.encode() in content:
                 notes.append(f'Kept an edited "{PROMPT_MARKER}" line: {rc}')
-    previous = snapshot(paths.vscode_settings)
-    if previous and previous.kind == 'file':
-        bom = b'\xef\xbb\xbf' if previous.value.startswith(b'\xef\xbb\xbf') else b''
-        try:
-            text = previous.value.decode('utf-8-sig')
-            content = bom + removed_vscode_settings(text).encode()
-        except ValueError as error:
-            raise ValueError(f'Fix the VS Code settings first: {paths.vscode_settings}: {error}') from error
-        if content != previous.value:
-            changes.append((paths.vscode_settings, previous, replace(previous, value=content)))
-            notes.append(f'Earlier VS Code font settings, if any, are backed up in {paths.state_dir / "dalftui/backups"}')
+    vscode_changes, vscode_notes = uninstalled_vscode(paths, installed, kept=edited)
+    changes += vscode_changes
+    notes += vscode_notes
     for path, template in ((paths.config_dir / 'tmux/local.conf', LOCAL_TMUX),
                            (paths.config_dir / 'kitty/local.conf', LOCAL_KITTY)):
         previous = snapshot(path)
-        if previous and previous.kind == 'file' and previous.value == template.encode():
+        if installed and previous and previous.kind == 'file' and previous.value == template.encode():
             changes.append((path, previous, None))
         elif previous:
             notes.append(f'Kept personal settings: {path}')
     if paths.root.is_symlink() and edited:
         notes.append(f'Kept {paths.root}: the edited loader still sources it')
-    elif paths.root.is_symlink():  # Last: the other files refer to this link.
+    elif paths.root.is_symlink() and installed:  # Last: the other files refer to this link.
         changes.append((paths.root, snapshot(paths.root), None))
+    elif paths.root.is_symlink():
+        notes.append(f'Kept, not a link to a dalftui checkout: {paths.root}')
     elif paths.root.exists():
         notes.append(f'Kept, not a dalftui link: {paths.root}')
     for note in notes:
@@ -712,7 +866,7 @@ def uninstall(paths=None, *, dry_run=False):
     if not changes:
         print('Nothing to uninstall.')
         return None
-    backup = apply(paths, changes, dry_run=dry_run)
+    backup = apply(paths, changes, dry_run=dry_run, operation='uninstall')
     if dry_run:
         return None
     print(f'Uninstalled dalftui configuration. Removed files are backed up in {backup}')

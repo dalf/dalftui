@@ -421,7 +421,9 @@ The small generated loader files are managed by the installer.
 Backups are stored under `~/.local/state/dalftui/backups/` (or `XDG_STATE_HOME`).
 Each backup directory contains the original files or symlinks and a
 `manifest.json` mapping them to their original paths. The backup directories are
-private. Backups and Python caches are excluded from Git.
+private. Backups and Python caches are excluded from Git. Next to them, `vscode.json`
+records which VS Code terminal font values install set and the values they replaced; every
+installation keeps it, even without VS Code, so values set later stay yours.
 
 ## Check for drift
 
@@ -485,15 +487,19 @@ installer's content, and backs up every file it changes or removes. Preview it f
 
 On Linux and macOS it removes the `~/.config/dalftui` link, the `~/.config/tmux/shortcuts.py`
 link, the generated `~/.tmux.conf` and kitty loaders, the kitty menu entry, the marked prompt line
-pair in `~/.bashrc` and `~/.zshrc`, and VS Code's `terminal.integrated.fontFamily` and
-`terminal.integrated.fontSize` while they are still `Hack Nerd Font` and `12`.
-When a backup holds the `~/.tmux.conf`, `kitty.conf` or `kitty.desktop` file or link you had
-before dalftui, it is put back. An edited loader (with the `~/.config/dalftui` link
-it sources), an edited prompt line, symlinks the
+pair in `~/.bashrc` and `~/.zshrc`, and the VS Code `terminal.integrated.fontFamily` and
+`terminal.integrated.fontSize` values install set, while they still hold them: a value install
+replaced is put back, and one it found already set is kept.
+When the backup made since the last uninstall holds the `~/.tmux.conf`, `kitty.conf` or
+`kitty.desktop` file or link you had before dalftui, it is put back. An edited loader (with the
+`~/.config/dalftui` link it sources), an edited prompt line, symlinks the
 installer did not create, and personal `local.conf` files are kept
 and reported; the override files are removed only while they are the unchanged
-templates. The removed VS Code values may have replaced your own: the earlier
-values are in the backups. Fonts, Oh My Posh, the backups, and the checkout are
+templates. `~/.config/dalftui` is removed only while a dalftui loader is installed or it links
+to a dalftui checkout; without either, the templates and VS Code values are kept too.
+Installations made before the VS Code record have their values recorded by the next
+`./install`; until then uninstall removes `Hack Nerd Font` and `12` as before, and the
+earlier values are in the backups. Fonts, Oh My Posh, the backups, and the checkout are
 kept. Running tmux and kitty keep their current configuration until restarted.
 
 On Windows:

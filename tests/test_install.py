@@ -1124,7 +1124,210 @@ class UninstallTests(DisposableSetup):
         self.assertTrue(updated.startswith(b'\xef\xbb\xbf{\r\n  // mine\r\n'))
         self.assertEqual(json.loads(terminal.clean_jsonc(updated.decode('utf-8-sig'))),
                          {'editor.fontSize': 14, 'terminal.integrated.fontSize': 15})
+        self.assertNotIn('Earlier VS Code font settings', output)  # The record says install replaced nothing.
+        self.assertFalse(setup.vscode_record_path(self.paths).exists())
+
+    def vscode_text(self):
+        return json.loads(terminal.clean_jsonc(self.paths.vscode_settings.read_text(encoding='utf-8-sig')))
+
+    def test_a_home_never_installed_keeps_matching_values_and_unrelated_links(self):
+        mine = self.directory / 'mydots'
+        mine.mkdir()
+        self.paths.root.parent.mkdir(parents=True)
+        self.paths.root.symlink_to(mine)
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.write_text('{"terminal.integrated.fontFamily": "Fira Code", '
+                                              '"terminal.integrated.fontSize": 12}\n')
+        local_tmux = self.paths.config_dir / 'tmux/local.conf'
+        local_tmux.parent.mkdir(parents=True)
+        local_tmux.write_text(setup.LOCAL_TMUX)
+        before = self.tree()
+        output = self.uninstall(dry_run=True) + self.uninstall()
+        self.assertIn(f'Kept, not a link to a dalftui checkout: {self.paths.root}', output)
+        self.assertIn('Nothing to uninstall.', output)
+        self.assertEqual(self.tree(), before)
+
+    def test_a_link_to_a_checkout_is_removed_without_loaders(self):
+        self.install()
+        self.paths.tmux.unlink()
+        self.paths.kitty.unlink()
+        self.uninstall()
+        self.assertFalse(self.paths.root.is_symlink())
+
+    def test_vscode_values_install_found_are_kept(self):
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        mine = {'editor.tabSize': 4, **terminal.VSCODE_SETTINGS}
+        self.paths.vscode_settings.write_text(json.dumps(mine))
+        self.install()
+        record = json.loads(setup.vscode_record_path(self.paths).read_text())
+        self.assertEqual(record['files'], {str(self.paths.vscode_settings): {}})
+        self.uninstall()
+        self.assertEqual(self.vscode_text(), mine)
+        self.assertFalse(setup.vscode_record_path(self.paths).exists())
+
+    def test_vscode_values_install_replaced_are_restored(self):
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        original = ('{\n  // mine\n  "terminal.integrated.fontFamily": "JetBrains Mono",\n'
+                    '  "terminal.integrated.fontSize": 14\n}\n')
+        self.paths.vscode_settings.write_text(original)
+        self.install()
+        self.assertEqual(self.vscode_text(), terminal.VSCODE_SETTINGS)
+        output = self.uninstall()
+        self.assertEqual(self.paths.vscode_settings.read_text(), original)
+        self.assertNotIn('Earlier VS Code font settings', output)
+
+    def test_only_the_vscode_value_install_changed_is_restored(self):
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        mine = {'terminal.integrated.fontFamily': 'Fira Code', 'terminal.integrated.fontSize': 12}
+        self.paths.vscode_settings.write_text(json.dumps(mine))
+        self.install()
+        self.uninstall()
+        self.assertEqual(self.vscode_text(), mine)
+
+    def test_an_installation_from_before_the_record_uninstalls_as_before(self):
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.write_text('{"editor.tabSize": 4}\n')
+        self.install()
+        setup.vscode_record_path(self.paths).unlink()
+        output = self.uninstall()
+        self.assertEqual(self.vscode_text(), {'editor.tabSize': 4})
         self.assertIn('Earlier VS Code font settings', output)
+        for path in (self.paths.root, self.paths.config_dir / 'tmux/local.conf'):
+            self.assertFalse(path.exists() or path.is_symlink(), path)
+
+    def test_rerunning_install_records_an_installation_from_before_the_record(self):
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.write_text('{}')
+        self.install()
+        record = setup.vscode_record_path(self.paths)
+        record.unlink()
+        self.install()
+        keys = json.loads(record.read_text())['files'][str(self.paths.vscode_settings)]
+        self.assertEqual(keys, {key: {'written': value} for key, value in terminal.VSCODE_SETTINGS.items()})
+        before = self.tree()
+        self.install()
+        self.assertEqual(self.tree(), before)
+        self.uninstall()
+        self.assertEqual(self.vscode_text(), {})
+
+    def test_an_unreadable_vscode_record_falls_back_to_matching_values(self):
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.write_text('{}')
+        self.install()
+        setup.vscode_record_path(self.paths).write_text('{broken')
+        output = self.uninstall()
+        self.assertIn('Ignoring an unreadable VS Code record', output)
+        self.assertEqual(self.vscode_text(), {})
+        self.assertFalse(setup.vscode_record_path(self.paths).exists())
+
+    def test_a_file_from_an_earlier_install_cycle_is_not_restored(self):
+        self.paths.tmux.write_text('set -g mouse off\n')
+        self.install()
+        self.uninstall()
+        self.assertEqual(self.paths.tmux.read_text(), 'set -g mouse off\n')
+        self.paths.tmux.unlink()  # The user no longer wants it.
+        self.install()
+        output = self.uninstall()
+        self.assertFalse(self.paths.tmux.exists())
+        self.assertNotIn('Restore', output)
+
+    def test_a_backup_name_cannot_leave_its_directory(self):
+        outside = self.directory / 'outside.txt'
+        outside.write_text('not a backup\n')
+        self.install()
+        manifest = self.paths.state_dir / 'dalftui/backups/1/manifest.json'
+        manifest.parent.mkdir(parents=True)
+        relative = os.path.relpath(outside, manifest.parent)
+        manifest.write_text(json.dumps([{'original': str(self.paths.tmux), 'backup': relative, 'kind': 'file'}]))
+        self.uninstall()
+        self.assertFalse(self.paths.tmux.exists())
+
+    def test_a_retried_uninstall_still_restores_the_original(self):
+        self.paths.tmux.write_text('set -g mouse off\n')
+        self.install()
+        unlink = Path.unlink
+
+        def fail_on_root(path, *args, **kwargs):
+            if path == self.paths.root:
+                raise OSError('simulated failure')
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', fail_on_root):
+            with self.assertRaisesRegex(OSError, 'simulated'):
+                self.uninstall()
+        self.assertIn(f'Restore {self.paths.tmux} from ', self.uninstall())
+        self.assertEqual(self.paths.tmux.read_text(), 'set -g mouse off\n')
+
+    def test_values_set_after_an_install_without_vscode_are_kept(self):
+        self.install()
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        mine = {'terminal.integrated.fontSize': 12, 'editor.tabSize': 4}
+        self.paths.vscode_settings.write_text(json.dumps(mine))
+        self.vscode_present.return_value = True
+        self.install()
+        self.uninstall()
+        self.assertEqual(self.vscode_text(), mine)
+
+    def test_a_link_to_a_checkout_shows_an_installation_from_before_the_record(self):
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.write_text('{}')
+        self.install()
+        setup.vscode_record_path(self.paths).unlink()
+        self.paths.tmux.unlink()
+        self.paths.kitty.unlink()
+        self.install()
+        self.uninstall()
+        self.assertEqual(self.vscode_text(), {})
+
+    def test_the_record_stays_while_an_edited_loader_is_kept(self):
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.write_text(json.dumps(terminal.VSCODE_SETTINGS))
+        self.install()
+        self.paths.tmux.write_text(self.paths.tmux.read_text() + 'set -g mouse on\n')
+        self.uninstall()
+        self.assertTrue(setup.vscode_record_path(self.paths).exists())
+        self.uninstall()
+        self.assertEqual(self.vscode_text(), terminal.VSCODE_SETTINGS)
+
+    def test_settings_that_are_not_an_object_stop_uninstall(self):
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.write_text('{"terminal.integrated.fontSize": 14}')
+        self.install()
+        self.paths.vscode_settings.write_text('[]')
+        with self.assertRaisesRegex(ValueError, 'Fix the VS Code settings first'):
+            self.uninstall()
+
+    def test_a_value_changed_by_an_update_keeps_what_install_first_replaced(self):
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.write_text('{"terminal.integrated.fontSize": 14}')
+        self.install()
+        with patch.dict(terminal.VSCODE_SETTINGS, {'terminal.integrated.fontSize': 13}):
+            self.install()
+            self.assertEqual(self.vscode_text()['terminal.integrated.fontSize'], 13)
+            self.uninstall()
+        self.assertEqual(self.vscode_text(), {'terminal.integrated.fontSize': 14})
+
+    def test_a_record_for_other_settings_is_kept_and_stops_value_matching(self):
+        self.vscode_present.return_value = True
+        self.paths.vscode_settings.parent.mkdir(parents=True)
+        self.paths.vscode_settings.write_text('{}')
+        self.install()
+        record = setup.vscode_record_path(self.paths)
+        content = json.loads(record.read_text())
+        content['files'] = {'/elsewhere/settings.json': content['files'][str(self.paths.vscode_settings)]}
+        record.write_text(json.dumps(content))
+        self.uninstall()
+        self.assertEqual(self.vscode_text(), terminal.VSCODE_SETTINGS)
+        self.assertEqual(set(json.loads(record.read_text())['files']), {'/elsewhere/settings.json'})
 
     def test_cli_uninstalls_without_dependencies_and_rejects_modes(self):
         self.install()
