@@ -210,7 +210,9 @@ session's own login, so a login that waits that long and then fails also counts
 as lost; only a reconnected session that lasts three minutes, longer than an
 OpenSSH server waits for a login, starts the waits over. Each attempt starts a new
 editor bridge and, when your configuration leaves `ConnectTimeout` unset, gives
-up on an unreachable host after ten seconds. While a connection freezes, **Enter,
+up on an unreachable host after ten seconds. Preparing that bridge, login
+included, may take three minutes on a reconnect; a server that stalls longer
+after the login counts as a failed attempt. While a connection freezes, **Enter,
 then `~.`** ends it at once (with your configured `EscapeChar`).
 
 What a reconnect opens depends on the mode. With remote tmux, the window resumes

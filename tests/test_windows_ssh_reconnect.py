@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -266,7 +267,8 @@ class ReconnectTests(unittest.TestCase):
         self.assertEqual(len(result.bridges), 2)
         self.assertIn('dalftui_reconnect=1', self.script(result.run[1]))
         self.assertIn('ConnectTimeout=10', result.run[1])
-        self.assertEqual(result.prepare[1][1]['ssh_options'], ['-o', 'ConnectTimeout=10'])
+        self.assertEqual(result.prepare[1][1]['ssh_options'],
+                         ['-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'ConnectTimeout=10'])
 
     def test_status_zero_closes_without_a_prompt(self):
         result = self.connect([(0, 600)])
@@ -301,8 +303,54 @@ class ReconnectTests(unittest.TestCase):
                 first, second = result.run
                 self.assertEqual(self.added_options(first), keepalive)
                 self.assertEqual(self.added_options(second), keepalive + timeout)
-                self.assertNotIn('ssh_options', result.prepare[0][1])
-                self.assertEqual(result.prepare[1][1].get('ssh_options', []), timeout)
+                # Preparation logs in first, so it has the session's keepalives; only a reconnect
+                # also bounds it as a whole.
+                self.assertEqual(result.prepare[0][1].get('ssh_options', []), keepalive)
+                self.assertNotIn('deadline', result.prepare[0][1])
+                self.assertEqual(result.prepare[1][1].get('ssh_options', []), keepalive + timeout)
+                self.assertEqual(result.prepare[1][1]['deadline'], picker.RECONNECT_PREPARE_SECONDS)
+
+    def test_a_preparation_past_its_deadline_is_stopped_and_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'terminated'
+            # Stands in for an ssh whose login succeeded and whose remote preparation stalls.
+            stalled = [sys.executable, '-c', 'import signal, sys, time\n'
+                       f'signal.signal(signal.SIGTERM, lambda *_: (open({str(marker)!r}, "w").close(), sys.exit(1)))\n'
+                       'sys.stdin.read()\ntime.sleep(60)\n']
+            started = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, 'took longer than 0.5 s'):
+                picker.run_with_deadline(stalled, b'token\n', None, 0.5)
+            self.assertLess(time.monotonic() - started, 10)
+            if sys.platform != 'win32':  # Windows has no SIGTERM handler: terminate() ends the process.
+                self.assertTrue(marker.exists(), 'ssh got no chance to restore the terminal')
+        self.assertEqual(picker.run_with_deadline([sys.executable, '-c', 'import sys; sys.exit(len(sys.stdin.read()))'],
+                                                  b'token\n', None, 30), 6)
+
+    @unittest.skipIf(sys.platform == 'win32', 'Windows ends the tree with taskkill /T, without SIGTERM')
+    def test_a_stopped_preparation_also_stops_what_ssh_started(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'proxy-terminated'
+            # A ProxyJump ssh still asking for the jump host's password when the deadline ends.
+            proxy = ('import signal, sys, time\n'
+                     f'signal.signal(signal.SIGTERM, lambda *_: (open({str(marker)!r}, "w").close(), sys.exit(1)))\n'
+                     'time.sleep(60)\n')
+            outer = ('import subprocess, sys, time\n'
+                     f'subprocess.Popen([sys.executable, "-c", {proxy!r}])\n'
+                     'sys.stdin.read()\ntime.sleep(60)\n')
+            with self.assertRaisesRegex(RuntimeError, 'took longer than'):
+                picker.run_with_deadline([sys.executable, '-c', outer], b'token\n', None, 1)
+            for _ in range(50):
+                if marker.exists():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(marker.exists(), 'the proxy child kept running')
+
+    def test_a_reconnect_whose_preparation_stalls_counts_down_again(self):
+        stalled = RuntimeError('Preparing the VS Code bridge on the SSH server took longer than 180 s.')
+        result = self.connect([(255, 60), stalled, (0, 5)], keys=['\r', '\r'])
+        self.assertEqual(result.status, 0)
+        self.assertIn('took longer than 180 s', result.errors)
+        self.assertEqual(len(result.prepare), 3)
 
     def test_modes_describe_what_a_reconnect_opens(self):
         check = 'health'

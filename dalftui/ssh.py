@@ -13,6 +13,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,6 +55,10 @@ STABLE_SESSION_SECONDS = 10
 # 120 s (LoginGraceTime) for it, so only a longer reconnected session clears the
 # count of failed attempts; the automatic attempts stay bounded.
 BACKOFF_RESET_SECONDS = 180
+# Keepalives end a reconnect's bridge preparation on a dead path, but not on a live server
+# that stalls after login (a hung home, a blocking rc file), which would stop the reconnect
+# loop. Its login, which this includes, may take LoginGraceTime too, so the bound is longer.
+RECONNECT_PREPARE_SECONDS = 180
 # Seconds before each automatic attempt; about five minutes in all, then ask.
 RECONNECT_DELAYS = (3, 5, 10, 20) + (30,) * 9
 TAB_KEY_BYTES = 8
@@ -471,22 +476,92 @@ def ssh_base(host, login=None):
     return args
 
 
+def descendants(pid):
+    """Return the processes that pid started, directly or not, from ps on Linux and macOS."""
+    try:
+        listing = subprocess.run(['ps', '-A', '-o', 'pid=', '-o', 'ppid='], stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=5, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    children = {}
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and all(field.isdigit() for field in fields):
+            children.setdefault(int(fields[1]), []).append(int(fields[0]))
+    found, pending = [], [pid]
+    while pending:
+        for child in children.get(pending.pop(), []):
+            found.append(child)
+            pending.append(child)
+    return found
+
+
+def stop_tree(process):
+    """Ask ssh and what it started to end, such as a ProxyJump ssh prompting on the terminal.
+
+    Unlike a kill, SIGTERM lets each restore a terminal left without echo by its password
+    prompt. A ProxyCommand child would otherwise outlive an ssh that has not logged in yet,
+    and read the keys meant for the countdown or the next login."""
+    if sys.platform == 'win32':
+        try:  # Windows has no SIGTERM; /T also ends the processes ssh.exe started.
+            subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        process.kill()
+        return
+    started = descendants(process.pid)  # Before ssh ends: its children then lose their parent.
+    process.terminate()
+    for pid in started:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass  # Already ended.
+
+
+def run_with_deadline(command, token, env, deadline):
+    """Run an ssh that may prompt for a login; stop it after deadline seconds, if given.
+
+    Only stdin is a pipe: on Windows, an output pipe held by a surviving ProxyCommand child
+    would block the wait after a kill."""
+    if deadline is None:
+        return subprocess.run(command, input=token, env=env).returncode
+    with subprocess.Popen(command, stdin=subprocess.PIPE, env=env) as process:
+        try:
+            process.communicate(token, timeout=deadline)
+        except subprocess.TimeoutExpired:
+            stop_tree(process)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            raise RuntimeError('Preparing the VS Code bridge on the SSH server took longer than '
+                               f'{deadline} s.') from None
+        except BaseException:
+            process.kill()  # As subprocess.run does, for a Ctrl+C.
+            raise
+    return process.returncode
+
+
 def prepare_editor_credentials(host, login, bridge, env, *, check_installation=False,
-                               ssh_options=()):
-    """Prepare private credentials, or return False when integration is absent."""
+                               ssh_options=(), deadline=None):
+    """Prepare private credentials, or return False when integration is absent.
+
+    deadline, in seconds, bounds the whole preparation, login included."""
     script = remote_bootstrap.prepare_credentials_script(
         bridge, check_installation=check_installation)
-    result = subprocess.run([*ssh_base(host, login), '-T', '-o', 'ClearAllForwardings=yes',
-                             *ssh_options, '--', host, 'sh -c ' + shlex.quote(script)],
-                            input=(bridge.token + '\n').encode('ascii'), env=env)
-    if check_installation and result.returncode == 3:
+    returncode = run_with_deadline([*ssh_base(host, login), '-T', '-o', 'ClearAllForwardings=yes',
+                                    *ssh_options, '--', host, 'sh -c ' + shlex.quote(script)],
+                                   (bridge.token + '\n').encode('ascii'), env, deadline)
+    if check_installation and returncode == 3:
         return False
-    if check_installation and result.returncode == 4:
+    if check_installation and returncode == 4:
         print('Remote dalftui cannot declare a supported editor bridge protocol. '
               'Update dalftui from https://github.com/dalf/dalftui on the older machine '
               'and reconnect. Connecting without the VS Code bridge.', file=sys.stderr)
         return False
-    if result.returncode:
+    if returncode:
         raise RuntimeError('Could not prepare the VS Code bridge credentials on the SSH server.')
     return True
 
@@ -636,7 +711,11 @@ class Connection:
             command['reconnect'] = True
         if self.keepalive or timeout:
             command['ssh_options'] = self.keepalive + timeout
-        prepare = {'ssh_options': timeout} if timeout else {}
+        # Preparation logs in first, so it gets the session's keepalives; only a reconnect,
+        # which nobody may be watching, also gets a deadline that ends a stall after login.
+        prepare = {'ssh_options': self.keepalive + timeout} if self.keepalive or timeout else {}
+        if reconnect:
+            prepare['deadline'] = RECONNECT_PREPARE_SECONDS
         bridge = EditorBridge(self.destination, env, self.transport)
         prepared = None
         self.ended = None
