@@ -80,6 +80,55 @@ Each bridge opens at most ten different folders in ten minutes, so a runaway
 remote loop cannot flood the desktop with windows. A folder already opened in
 that period always opens again; reconnecting resets the count.
 
+## Open URLs and folders with xdg-open
+
+Over SSH, interactive bash shells on Linux servers put `dalftui/linux/path`
+first on `PATH`. That directory holds only an `xdg-open` stand-in, which
+handles one argument:
+
+- An http or https URL opens in the desktop's default browser.
+- An existing directory, relative or absolute, opens as its real server path in
+  a VS Code Remote-SSH window, through the same request as F3.
+- Anything else (files, `mailto:` and other schemes, several arguments) goes to
+  the server's own `xdg-open` unchanged, as does a target the bridge cannot
+  take. Without a system `xdg-open`, the arguments are printed and the exit
+  status is 3.
+
+```sh
+xdg-open https://github.com/dalf/dalftui
+xdg-open .
+```
+
+Programs that run `xdg-open`, such as `gh browse`, are covered. For
+`git web--browse` and `git help --web`, run
+`git config --global web.browser xdg-open` on the server. `BROWSER` is not set,
+so Python tools such as `az`, `aws`, `gcloud` and `jupyter` keep their own
+behaviour.
+
+Inside tmux, the stand-in uses the bridge of the session's most recently active
+attached terminal, not the pane's environment; outside tmux, it uses the login
+shell's own. Without a bridge, it prints a short message and falls back to the
+system `xdg-open`. Shells started before installation keep their old `PATH`:
+open a new pane or window. zsh and macOS servers are not wired.
+
+The desktop refuses localhost and private-network URLs, because a login
+callback on the server would reach the desktop instead. The stand-in prints a
+hint and falls back: use a device-code login, or forward the port with
+`ssh -L`. Each bridge opens at most 3 URLs in 10 seconds and 20 in ten minutes;
+every open counts, repeats included, and reconnecting resets the count. Error
+messages never include the URL.
+
+The desktop opens URLs in a detached process that outlives the connection:
+
+| Desktop | Opener |
+| --- | --- |
+| Linux | `xdg-open`, else `gio open`; needs `DISPLAY` or `WAYLAND_DISPLAY` |
+| macOS | `/usr/bin/open` |
+| Windows | The default URL handler (`os.startfile`) |
+
+A desktop older than this feature answers with an error and opens nothing; the
+stand-in then asks to update dalftui on the desktop and prints the URL.
+
 ## Bridge version compatibility
 
 The desktop checks for `bin/vscode.py` and checks the remote protocol with

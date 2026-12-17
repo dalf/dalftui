@@ -54,6 +54,9 @@ not establish compatibility when their meaning or bootstrap behavior changes.
   [dalftui/linux/tmux-start.sh](dalftui/linux/tmux-start.sh) owns the canonical
   startup policy. `bin/tmux-start.sh` forwards local startup; remote execution
   embeds the canonical policy directly.
+- `dalftui/linux/path/` is put first on `PATH` in SSH shells by `config/prompt.bash`;
+  every file there shadows a system command, so it holds only the executable
+  `xdg-open` stand-in, which forwards to `bin/open_url.py`.
 - The package runs from the checkout without pip installation. Keep `config/`,
   `vendor/`, and the flat `tests/` layout; do not add speculative platform directories.
 
@@ -75,7 +78,7 @@ Keep installation entrypoints at the root: `install` is the Linux installer;
 `install.cmd` invokes the Windows installer `install.ps1` with a process-scoped
 execution-policy bypass; `bootstrap.cmd` runs `bootstrap` with the Python uv finds, as one
 parenthesized block, because bootstrap's `git pull` can rewrite it while cmd runs it. Runtime and maintenance launchers belong in `bin/`:
-`reload`, `shortcuts.py`, `ssh_picker.py`, `session_owner.py`, `vscode.py`, `terminal_settings.py`,
+`reload`, `shortcuts.py`, `ssh_picker.py`, `session_owner.py`, `vscode.py`, `open_url.py`, `terminal_settings.py`,
 `tmux_label.py`, `profile.ps1`, `ssh-tab.ps1`, and `tmux-start.sh`. They forward to implementations
 under `dalftui/` and resolve the checkout independently of the working directory.
 Python launchers resolve symlinks before finding the checkout.

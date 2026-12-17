@@ -33,9 +33,12 @@ needed. Representative layout:
 │   │   ├── session_owner.py
 │   │   ├── remote_bootstrap.py
 │   │   ├── ops.py
+│   │   ├── open_url.py
 │   │   ├── package-status.sh
 │   │   ├── system-status.sh
-│   │   └── tmux-start.sh
+│   │   ├── tmux-start.sh
+│   │   └── path/
+│   │       └── xdg-open
 │   └── windows/
 │       ├── ssh.py
 │       ├── host_picker.py
@@ -57,6 +60,7 @@ needed. Representative layout:
 │   ├── ssh_picker.py
 │   ├── session_owner.py
 │   ├── vscode.py
+│   ├── open_url.py
 │   ├── terminal_settings.py
 │   ├── tmux_label.py
 │   ├── profile.ps1
@@ -94,6 +98,10 @@ checks from `dalftui/linux/package-status.sh` and `dalftui/linux/system-status.s
 [dalftui/linux/tmux-start.sh](../dalftui/linux/tmux-start.sh) is
 the canonical startup policy: `bin/tmux-start.sh` forwards local startup, while
 remote execution embeds the canonical policy directly.
+`dalftui/linux/path/` holds only the `xdg-open` stand-in, which `config/prompt.bash`
+puts first on `PATH` in SSH shells: every file in it shadows a system command, so
+add nothing else there. The stand-in forwards web URLs and directories to
+`bin/open_url.py` ([dalftui/linux/open_url.py](../dalftui/linux/open_url.py)).
 
 Installation entrypoints stay at the root; runtime and maintenance commands
 live in `bin/`:
@@ -109,6 +117,7 @@ live in `bin/`:
 | [bin/ssh_picker.py](../bin/ssh_picker.py) | Shared SSH launcher |
 | [bin/session_owner.py](../bin/session_owner.py) | tmux hooks for one client per session and the SSH agent alias; `status` and `enable` commands |
 | [bin/vscode.py](../bin/vscode.py) | Shared editor launcher and remote discovery target |
+| [bin/open_url.py](../bin/open_url.py) | Server helper of the `xdg-open` stand-in: web URLs to the desktop browser, directories to VS Code |
 | [bin/profile.ps1](../bin/profile.ps1) | PowerShell profile loader |
 | [bin/ssh-tab.ps1](../bin/ssh-tab.ps1) | Windows Terminal Ctrl+Shift+F2 SSH-tab launcher |
 | [bin/terminal_settings.py](../bin/terminal_settings.py) | Terminal settings CLI |

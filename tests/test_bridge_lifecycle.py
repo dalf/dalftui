@@ -15,6 +15,20 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dalftui import vscode
 
+URL = 'https://example.com/device?code=SECRET-CODE'
+
+
+class FakeOpener:
+    """A finished opener process, for platform command checks."""
+    def __init__(self, returncode=0):
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):  # pylint: disable=unused-argument
+        return self.returncode
+
 
 class ObservedBridge(vscode.EditorBridge):
     """Observe handler entry/completion without replacing request processing."""
@@ -505,6 +519,247 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(self.launch.call_count, vscode.MAX_NEW_FOLDERS + 1)
             now += vscode.NEW_FOLDER_PERIOD
             self.assertTrue(request('/project/extra').get('ok'))
+
+    def mock_openers(self, returncode=0):
+        """Replace every browser opener; return (Popen, os.startfile) mocks."""
+        popen = self.enterContext(patch.object(vscode.subprocess, 'Popen',
+                                               return_value=FakeOpener(returncode)))
+        startfile = self.enterContext(patch.object(vscode.os, 'startfile', create=True))
+        return popen, startfile
+
+    def url_request(self, bridge, url=URL):
+        connection = self.connect(bridge)
+        vscode.send_message(connection, vscode.url_request_message(url, bridge.token))
+        return vscode.read_message(connection)
+
+    def test_url_requests_open_the_browser_and_folder_requests_the_editor(self):
+        popen, startfile = self.mock_openers()
+        self.enterContext(patch.object(vscode, 'url_command', lambda url, env: ['opener', url]))
+        bridge = self.bridge()
+        self.assertEqual(self.url_request(bridge), {'ok': True, 'protocol_version': 1})
+        self.assertEqual(popen.call_count + startfile.call_count, 1)
+        self.launch.assert_not_called()
+        self.valid(bridge)
+        self.launch.assert_called_once()
+        self.assertEqual(popen.call_count + startfile.call_count, 1)
+        # An unknown action reaches neither the browser nor the editor.
+        connection = self.connect(bridge)
+        vscode.send_message(connection, {'action': 'open_file', 'url': URL, 'token': bridge.token})
+        self.assertIn('Unsupported', vscode.read_message(connection)['error'])
+        connection = self.connect(bridge)
+        vscode.send_message(connection, {'action': 'open_url', 'url': URL,
+                                         'folder': '/project', 'token': bridge.token})
+        self.assertIn('Unsupported', vscode.read_message(connection)['error'])
+        connection = self.connect(bridge)
+        vscode.send_message(connection, {'action': 'open_url', 'url': URL, 'token': 'f' * 64})
+        self.assertIn('credentials', vscode.read_message(connection)['error'])
+        self.assertEqual(popen.call_count + startfile.call_count, 1)
+        self.launch.assert_called_once()
+
+    def test_url_rate_limit_counts_every_open_including_repeats(self):
+        self.assertEqual(vscode.URL_RATE_LIMITS, ((3, 10), (20, 600)))
+        popen, startfile = self.mock_openers()
+        self.enterContext(patch.object(vscode, 'url_command', lambda url, env: ['opener', url]))
+        bridge = self.bridge()
+        now = 1000.0
+        with patch.object(vscode.time, 'monotonic', lambda: now):
+            opened = 0
+            while opened < 20:
+                for _ in range(min(3, 20 - opened)):
+                    self.assertTrue(self.url_request(bridge).get('ok'))
+                    opened += 1
+                if opened < 20:
+                    self.assertIn('3 URLs in the last 10 seconds',
+                                  self.url_request(bridge)['error'])
+                now += 10
+            self.assertIn('20 URLs in the last 600 seconds', self.url_request(bridge)['error'])
+            self.assertEqual(popen.call_count + startfile.call_count, 20)
+            now += 600
+            self.assertTrue(self.url_request(bridge).get('ok'))
+        # Folder limits are separate.
+        self.valid(bridge)
+        self.launch.assert_called_once()
+
+    def test_local_and_private_urls_are_refused_without_echoing_the_url(self):
+        popen, startfile = self.mock_openers()
+        self.enterContext(patch.object(vscode, 'url_command', lambda url, env: ['opener', url]))
+        bridge = self.bridge()
+        local = ('http://localhost:8400/?code=SECRET', 'http://LOCALHOST./?code=SECRET',
+                 'http://app.localhost/?code=SECRET', 'http://127.0.0.1:8400/?code=SECRET',
+                 'http://127.1/?code=SECRET', 'http://2130706433/?code=SECRET',
+                 'http://0x7f.0.0.1/?code=SECRET', 'http://0177.0.0.1/?code=SECRET',
+                 'http://0/?code=SECRET', 'http://0.0.0.0:8080/?code=SECRET',
+                 'http://[::1]:8400/?code=SECRET', 'http://[::]/?code=SECRET',
+                 'http://[::ffff:127.0.0.1]/?code=SECRET', 'http://[::ffff:a00:1]/?code=SECRET',
+                 'http://10.1.2.3/?code=SECRET', 'http://172.16.0.1/?code=SECRET',
+                 'http://192.168.1.1/?code=SECRET', 'http://169.254.169.254/?code=SECRET',
+                 'http://[fe80::1]/?code=SECRET', 'http://[fd00::1]/?code=SECRET',
+                 'http://224.0.0.1/?code=SECRET', 'http://240.0.0.1/?code=SECRET',
+                 'http://localhost4/?code=SECRET', 'http://localhost4.localdomain4/?code=SECRET',
+                 'http://localhost6:8400/?code=SECRET',
+                 'http://localhost6.localdomain6/?code=SECRET',
+                 'http://100.64.0.1/?code=SECRET', 'http://100.127.255.254/?code=SECRET',
+                 'http://[ff02::1]/?code=SECRET', 'http://233.252.0.1/?code=SECRET')
+        for url in local:
+            with self.subTest(url=url):
+                error = self.url_request(bridge, url)['error']
+                self.assertIn('device-code', error)
+                self.assertNotIn('SECRET', error)
+        for url in ('http://%6c%6fcalhost/?code=SECRET', 'http://127.0.0.1.5/?code=SECRET',
+                    'http://256.0.0.1/?code=SECRET', 'http://09.0.0.1/?code=SECRET',
+                    'http://example.123/?code=SECRET', 'http://[fe80::1%25eth0]/?code=SECRET'):
+            with self.subTest(url=url):
+                error = self.url_request(bridge, url)['error']
+                self.assertIn('invalid IP address', error)
+                self.assertNotIn('SECRET', error)
+        for url in ('https://example.com/', 'http://8.8.8.8/', 'http://[2606:4700::1]/',
+                    'http://100.128.0.1/', 'https://localhost.example.com/', 'https://1.2.3.0x/',
+                    'https://localhost6.example.com/'):
+            with self.subTest(url=url):
+                self.assertIsNone(vscode.url_host_problem(url))
+        self.assertEqual(popen.call_count + startfile.call_count, 0)
+        # Refused URLs do not consume the rate limit.
+        for _ in range(3):
+            self.assertTrue(self.url_request(bridge).get('ok'))
+
+    def test_url_openers_per_platform_use_a_clean_detached_environment(self):
+        base = dict(PATH='desktop-path', HOME='/home/alice', TMUX='/tmp/tmux,1,0', TMUX_PANE='%3',
+                    VSCODE_IPC_HOOK_CLI='/tmp/vscode.sock', ELECTRON_RUN_AS_NODE='1')
+        found = {'xdg-open': '/usr/bin/xdg-open', 'gio': '/usr/bin/gio'}
+        cases = (
+            ('xdg-open on X11', False, False, dict(DISPLAY=':0'), found,
+             ['/usr/bin/xdg-open', URL]),
+            ('xdg-open on Wayland', False, False, dict(WAYLAND_DISPLAY='wayland-0'), found,
+             ['/usr/bin/xdg-open', URL]),
+            ('gio fallback', False, False, dict(DISPLAY=':0'), {'gio': '/usr/bin/gio'},
+             ['/usr/bin/gio', 'open', '--', URL]),
+            ('macOS', False, True, {}, {}, ['/usr/bin/open', URL]),
+            ('Windows', True, False, {}, {}, None),
+        )
+        for label, windows, macos, extra, commands, argv in cases:
+            with self.subTest(label):
+                env = dict(base, **extra)
+                bridge = self.bridge(env=env)
+                popen, startfile = self.mock_openers()
+                with (patch.object(vscode, 'WINDOWS', windows), patch.object(vscode, 'MACOS', macos),
+                      patch.object(vscode.shutil, 'which',
+                                   side_effect=lambda name, path, found=commands: found.get(name)) as which):
+                    bridge.open_url(URL)
+                if argv is None:
+                    startfile.assert_called_once_with(URL)
+                    popen.assert_not_called()
+                    continue
+                startfile.assert_not_called()
+                popen.assert_called_once()
+                self.assertEqual(popen.call_args.args[0], argv)
+                kwargs = popen.call_args.kwargs
+                self.assertEqual(kwargs['env'], dict(PATH='desktop-path', HOME='/home/alice', **extra))
+                self.assertIs(kwargs['start_new_session'], True)
+                for stream in ('stdin', 'stdout', 'stderr'):
+                    self.assertEqual(kwargs[stream], subprocess.DEVNULL)
+                self.assertFalse(kwargs.get('shell', False))
+                if not macos:
+                    self.assertTrue(all(call.kwargs['path'] == 'desktop-path'
+                                        for call in which.call_args_list))
+                self.assertFalse(bridge.processes)
+                self.assertEqual(bridge.env, env)
+
+    def test_linux_url_errors_without_a_display_or_opener_name_no_url(self):
+        cases = (({'PATH': 'desktop-path'}, {'xdg-open': '/usr/bin/xdg-open'}, 'graphical session'),
+                 ({'PATH': 'desktop-path', 'DISPLAY': ':0'}, {}, 'install xdg-open'))
+        for env, commands, error in cases:
+            with self.subTest(error=error):
+                bridge = self.bridge(env=env)
+                popen, startfile = self.mock_openers()
+                with (patch.object(vscode, 'WINDOWS', False), patch.object(vscode, 'MACOS', False),
+                      patch.object(vscode.shutil, 'which',
+                                   side_effect=lambda name, path, found=commands: found.get(name))):
+                    with self.assertRaisesRegex(RuntimeError, error) as caught:
+                        bridge.open_url(URL)
+                self.assertNotIn('SECRET', str(caught.exception))
+                popen.assert_not_called()
+                startfile.assert_not_called()
+
+    def test_opener_start_failures_do_not_echo_the_url(self):
+        bridge = self.bridge()
+        _, startfile = self.mock_openers()
+        startfile.side_effect = OSError(2, 'The system cannot find the file specified', URL)
+        with patch.object(vscode, 'WINDOWS', True):
+            with self.assertRaisesRegex(RuntimeError, 'default browser') as caught:
+                bridge.open_url(URL)
+        self.assertNotIn('SECRET', str(caught.exception))
+        with (patch.object(vscode, 'WINDOWS', False),
+              patch.object(vscode, 'url_command', lambda url, env: ['/missing/xdg-open', url]),
+              patch.object(vscode.subprocess, 'Popen',
+                           side_effect=FileNotFoundError(2, 'No such file', URL))):
+            with self.assertRaisesRegex(RuntimeError, 'Could not start xdg-open') as caught:
+                bridge.open_url(URL)
+        self.assertNotIn('SECRET', str(caught.exception))
+
+    def test_early_opener_failure_is_reported_and_reaped_without_the_url(self):
+        bridge = self.bridge()
+        children = []
+        real_popen = subprocess.Popen
+
+        def start(*args, **kwargs):
+            children.append(real_popen(*args, **kwargs))
+            return children[-1]
+
+        program = 'import sys; sys.stderr.write(sys.argv[1]); sys.exit(4)'
+        with (patch.object(vscode, 'WINDOWS', False),
+              patch.object(vscode, 'url_command',
+                           lambda url, env: [sys.executable, '-c', program, url]),
+              patch.object(vscode.subprocess, 'Popen', side_effect=start)):
+            with self.assertRaisesRegex(RuntimeError, 'exit status 4') as caught:
+                bridge.open_url(URL)
+        self.assertNotIn('SECRET', str(caught.exception))
+        self.assertEqual(len(children), 1)
+        self.assertEqual(children[0].poll(), 4)
+        self.assertFalse(bridge.processes)
+
+    def test_url_opener_is_detached_and_survives_bridge_shutdown(self):
+        bridge = self.bridge()
+        children = []
+        real_popen = subprocess.Popen
+        started = threading.Event()
+
+        def start(*args, **kwargs):
+            children.append(real_popen(*args, **kwargs))
+            self.addCleanup(children[-1].wait, 5)
+            self.addCleanup(children[-1].kill)
+            started.set()
+            return children[-1]
+
+        with (patch.object(vscode, 'WINDOWS', False), patch.object(vscode, 'URL_START_WAIT', 30),
+              patch.object(vscode, 'url_command',
+                           lambda url, env: [sys.executable, '-c', 'import time; time.sleep(60)']),
+              patch.object(vscode.subprocess, 'Popen', side_effect=start)):
+            done, outcome, _ = self.background(lambda: bridge.open_url(URL))
+            self.assertTrue(started.wait(5))
+            # The opener never joins the editor processes killed on shutdown.
+            self.assertFalse(bridge.processes)
+            self.assertFalse(done.wait(0.3), 'The opener wait should last until it exits or stops')
+            self.stop_bridge(bridge)
+            # Shutdown ends the early-failure wait without killing the opener.
+            self.assertTrue(done.wait(3))
+        self.assertEqual(outcome, [None])
+        self.assertEqual(len(children), 1)
+        self.assertIsNone(children[0].poll())
+        if os.name != 'nt':
+            self.assertEqual(os.getsid(children[0].pid), children[0].pid)
+
+    def test_stopped_bridge_starts_no_opener(self):
+        bridge = self.bridge()
+        self.stop_bridge(bridge)
+        popen, startfile = self.mock_openers()
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                with (patch.object(vscode, 'WINDOWS', windows),
+                      patch.object(vscode, 'url_command', lambda url, env: ['opener', url])):
+                    with self.assertRaisesRegex(RuntimeError, 'stopped'):
+                        bridge.open_url(URL)
+        popen.assert_not_called()
+        startfile.assert_not_called()
 
     @unittest.skipIf(os.name == 'nt', 'Private Unix sockets are the Linux transport')
     def test_unix_shutdown_interrupts_readers_and_removes_private_directory(self):

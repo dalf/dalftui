@@ -1,0 +1,71 @@
+#!/bin/sh
+# dalftui's xdg-open stand-in for SSH servers. config/prompt.bash puts this
+# directory first on PATH in interactive shells over SSH; it holds nothing else,
+# because every file here shadows a system command.
+#
+# One http or https URL opens in the desktop's default browser, and one existing
+# directory in a VS Code Remote-SSH window, through the dalftui editor bridge
+# (bin/open_url.py). Anything else, or a target the desktop does not take, goes
+# to the next xdg-open on PATH, with the original arguments. Without one, the
+# arguments are printed to stderr and the exit status is 3.
+# That opener gets DALFTUI_XDG_OPEN set to this process ID: a stand-in it runs
+# directly, or execs into, skips the helper, which has already declined the
+# target. Programs it starts later (a pager, an editor's shell) have other
+# parent IDs, so their own xdg-open calls reach the desktop again.
+# Other copies of this script are skipped too, by this marker, so that two
+# checkouts on PATH never hand the target back and forth:
+# dalftui-xdg-open-stand-in
+
+# This script's real location, through the ~/.config/dalftui link.
+self=$(readlink -f -- "$0" 2>/dev/null) || self=
+if [ -z "$self" ]; then
+    self=$(cd -P -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0") || self=$0
+fi
+here=$(dirname -- "$self")
+
+guarded=
+case ${DALFTUI_XDG_OPEN-} in
+    "$$" | "$PPID") guarded=1 ;;
+esac
+
+if [ -z "$guarded" ] && [ "$#" -eq 1 ] && command -v python3 >/dev/null 2>&1; then
+    case $1 in
+        [Hh][Tt][Tt][Pp]://* | [Hh][Tt][Tt][Pp][Ss]://*) handle=1 ;;
+        *) if [ -d "$1" ]; then handle=1; else handle=; fi ;;
+    esac
+    if [ -n "$handle" ] && python3 "$here/../../../bin/open_url.py" "$1"; then
+        exit 0
+    fi
+fi
+
+# The next xdg-open on PATH that is not this script or a copy of it.
+real_path() {
+    readlink -f -- "$1" 2>/dev/null || {
+        directory=$(cd -P -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) &&
+            printf '%s\n' "$directory/$(basename -- "$1")"
+    }
+}
+system=
+saved_ifs=$IFS
+IFS=:
+set -f
+for entry in $PATH; do
+    candidate=${entry:-.}/xdg-open
+    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    resolved=$(real_path "$candidate") || continue
+    [ "$resolved" != "$self" ] || continue
+    [ "$(dirname -- "$resolved")" != "$here" ] || continue
+    ! grep -Fqs dalftui-xdg-open-stand-in "$resolved" || continue
+    system=$candidate
+    break
+done
+set +f
+IFS=$saved_ifs
+
+if [ -n "$system" ]; then
+    DALFTUI_XDG_OPEN=$$
+    export DALFTUI_XDG_OPEN
+    exec "$system" "$@"
+fi
+printf '%s\n' "$@" >&2
+exit 3

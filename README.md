@@ -40,6 +40,9 @@ The intended everyday workflow on a configured Linux desktop is (keys in
 4. Open the active pane's folder in VS Code. For a remote pane with editor
    integration available, the request travels back to the desktop and opens
    that folder through VS Code Remote - SSH.
+   Over SSH, `xdg-open URL` and `xdg-open DIR` on the server open the URL in the
+   desktop browser and the folder in VS Code; see
+   [VS Code bridge](docs/vscode-bridge.md#open-urls-and-folders-with-xdg-open).
 
 ### Shortcuts
 

@@ -1,4 +1,6 @@
 """Check the bridge contract against frozen peers, not two matching new peers."""
+# AGENTS.md keeps every compatibility check against the frozen peers in this module.
+# pylint: disable=too-many-lines
 import importlib.util
 import json
 import os
@@ -44,6 +46,9 @@ bootstrap_v2_spec = importlib.util.spec_from_file_location(
     'frozen_ssh_bootstrap_v2', Path(__file__).parent / 'fixtures/ssh_bootstrap_v2.py')
 bootstrap_v2 = importlib.util.module_from_spec(bootstrap_v2_spec)
 bootstrap_v2_spec.loader.exec_module(bootstrap_v2)
+
+
+URL = 'https://login.example.com/device?code=ONE-TIME&state=a%20b#frag'
 
 
 def sshd_remote_forward(test, bridge):
@@ -720,6 +725,54 @@ class FrozenPeerTests(unittest.TestCase):
         # exceed the deployed peer's fixed limit. Missing metadata still means v1.
         self.assertEqual(protocol.parse_request(outcome['message']).protocol_version, 1)
 
+    def test_current_remote_url_request_gets_legacy_error_from_old_laptop(self):
+        # A launch error proves that the old laptop never reached its launch.
+        endpoint, worker, outcome = self.old_laptop(launch_error='The old laptop launched.')
+        with self.assertRaises(RuntimeError) as caught:
+            vscode.open_url_request(endpoint, URL, legacy.TOKEN)
+        self.assertEqual(str(caught.exception), protocol.LEGACY_URL_ERROR)
+        self.assert_old_laptop_finished(worker, outcome)
+        self.assertEqual(outcome['message'], {'protocol_version': 1, 'action': 'open_url',
+                                              'url': URL, 'token': legacy.TOKEN})
+        self.assertNotIn('folder', outcome['message'])
+
+    def test_frozen_v2_laptop_rejects_url_request_before_launch(self):
+        for version in (1, 2):
+            with self.subTest(protocol_version=version):
+                message = protocol.url_request_message(URL, legacy.TOKEN, protocol_version=version)
+                self.assertNotIn('folder', message)
+                connection = MemoryConnection()
+                protocol.send_message(connection, message)
+                decoded = frozen_v2.read_message(MemoryConnection(connection.sent))
+                # The v2 bridge parses before admission and launch, so a
+                # decoding error means no editor was started.
+                with self.assertRaises(ValueError) as caught:
+                    frozen_v2.parse_request(decoded)
+                self.assertEqual(str(caught.exception), protocol.LEGACY_URL_ERROR)
+
+    def test_legacy_url_error_is_what_frozen_laptops_answer_without_a_folder(self):
+        for peer in (legacy, frozen_v2):
+            with self.subTest(peer=peer.__name__):
+                with self.assertRaises(ValueError) as caught:
+                    peer.validate_folder(None)
+                self.assertEqual(str(caught.exception), protocol.LEGACY_URL_ERROR)
+
+    def test_old_remote_client_never_reaches_the_current_laptop_browser(self):
+        with (patch.object(vscode, 'launch') as launch,
+              patch.object(vscode.EditorBridge, 'open_url') as open_url):
+            with vscode.EditorBridge('alice@fixed-server', transport='tcp') as bridge:
+                legacy.request(f'tcp:127.0.0.1:{bridge.local_port}', legacy.FOLDER, bridge.token)
+        launch.assert_called_once()
+        open_url.assert_not_called()
+
+    def test_current_remote_url_request_reaches_current_laptop_browser(self):
+        with (patch.object(vscode, 'launch') as launch,
+              patch.object(vscode.EditorBridge, 'open_url') as open_url):
+            with vscode.EditorBridge('alice@fixed-server', transport='tcp') as bridge:
+                vscode.open_url_request(f'tcp:127.0.0.1:{bridge.local_port}', URL, bridge.token)
+        open_url.assert_called_once_with(URL)
+        launch.assert_not_called()
+
     def test_current_laptop_rejects_unknown_protocol_before_launch(self):
         with patch.object(vscode, 'launch') as launch:
             with vscode.EditorBridge('server', transport='tcp') as bridge:
@@ -795,6 +848,116 @@ class ContractTests(unittest.TestCase):
                          (legacy.FOLDER, legacy.TOKEN, 2))
         frozen_v2.parse_response({'protocol_version': 2, 'ok': True})
         protocol.parse_response({'protocol_version': 2, 'ok': True})
+
+    def test_url_request_message_is_an_optional_action_without_a_folder(self):
+        message = protocol.url_request_message(URL, legacy.TOKEN)
+        self.assertEqual(message, {'protocol_version': 1, 'action': 'open_url',
+                                   'url': URL, 'token': legacy.TOKEN})
+        connection = MemoryConnection()
+        protocol.send_message(connection, message)
+        self.assertEqual(legacy.read_message(MemoryConnection(connection.sent)), message)
+        request = protocol.parse_request(protocol.read_message(MemoryConnection(connection.sent)))
+        self.assertEqual(request, protocol.OpenUrlRequest(URL, legacy.TOKEN, 1))
+        request = protocol.parse_request(protocol.url_request_message(
+            URL, legacy.TOKEN, protocol_version=2))
+        self.assertEqual(request, protocol.OpenUrlRequest(URL, legacy.TOKEN, 2))
+        # Messages without metadata are v1, as for folder requests.
+        request = protocol.parse_request({'action': 'open_url', 'url': URL, 'token': legacy.TOKEN})
+        self.assertEqual(request.protocol_version, 1)
+
+    def test_folder_requests_without_action_decode_as_before(self):
+        request = protocol.parse_request(protocol.read_message(MemoryConnection(legacy.REQUEST_LINE)))
+        self.assertEqual(request, protocol.OpenFolderRequest(legacy.FOLDER, legacy.TOKEN, 1))
+        # A URL field without an action is an ignored unknown field.
+        request = protocol.parse_request({'folder': legacy.FOLDER, 'token': legacy.TOKEN, 'url': URL})
+        self.assertEqual(request, protocol.OpenFolderRequest(legacy.FOLDER, legacy.TOKEN, 1))
+
+    def test_unknown_actions_and_actions_with_folders_are_rejected(self):
+        messages = [
+            {'action': 'open_url', 'url': URL, 'folder': legacy.FOLDER},
+            {'action': 'open_url', 'folder': legacy.FOLDER},
+            {'action': 'open_folder', 'folder': legacy.FOLDER},
+            {'action': 'open_file', 'url': URL},
+            {'action': 'OPEN_URL', 'url': URL},
+            {'action': None, 'folder': legacy.FOLDER},
+            {'action': '', 'url': URL},
+            {'action': ['open_url'], 'url': URL},
+        ]
+        for message in messages:
+            with self.subTest(message=message):
+                with self.assertRaises(ValueError) as caught:
+                    protocol.parse_request(dict(message, token=legacy.TOKEN))
+                self.assertEqual(str(caught.exception), protocol.UNSUPPORTED_REQUEST_ERROR)
+        # Credentials are still checked first and the version before both.
+        with self.assertRaisesRegex(ValueError, 'credentials'):
+            protocol.parse_request({'action': 'open_url', 'url': URL, 'token': 'wrong'})
+        with self.assertRaises(protocol.IncompatibleProtocolError):
+            protocol.parse_request({'action': 'open_url', 'url': URL, 'token': legacy.TOKEN,
+                                    'protocol_version': 3})
+        with self.assertRaisesRegex(ValueError, 'http and https'):
+            protocol.parse_request({'action': 'open_url', 'token': legacy.TOKEN})
+
+    def test_only_plain_http_and_https_urls_are_valid(self):
+        valid = ('http://example.com', 'https://example.com/', 'HTTPS://Example.COM:8443/a?b=c#d',
+                 'https://example.com/path;p?q=a%20b&r=%22', 'http://[2001:db8::1]:8080/',
+                 'https://xn--bcher-kva.example/', 'https://login.microsoftonline.com/common/oauth2/'
+                 "v2.0/authorize?client_id=x&redirect_uri=http%3A%2F%2Flocalhost%3A8400&scope=a+b'c",
+                 'https://example.com/' + 'x' * (protocol.MAX_URL_LENGTH - 20))
+        for url in valid:
+            with self.subTest(url=url[:80]):
+                protocol.validate_url(url)
+                self.assertEqual(protocol.parse_request(
+                    protocol.url_request_message(url, legacy.TOKEN)).url, url)
+        invalid = (None, b'https://example.com', 1, [], '', 'example.com', '//example.com/',
+                   'file:///etc/passwd', 'javascript:alert(1)', 'vscode://file/etc/passwd',
+                   'ms-settings:privacy', 'mailto:alice@example.com', 'ftp://example.com/',
+                   'data:text/html,hi', '-https://example.com', '--help', 'http:example.com',
+                   'http:///path', 'https://', 'https://:443/', 'https://example.com/a b',
+                   'https://example.com/\t', 'https://example.com/\n', 'https://example.com/\0',
+                   'https://example.com/\x7f', 'https://example.com/\x1b[31m',
+                   'https://example.com\\@evil.example/', 'https://example.com/"', 'https://example.com/<a>',
+                   'https://example.com/`id`', 'https://exämple.com/', 'https://example.com/\u00e9',
+                   'https://user@example.com/', 'https://user:secret@example.com/',
+                   'https://:secret@example.com/', 'http://[::1/', 'http://[example]/',
+                   'https://example.com/' + 'x' * (protocol.MAX_URL_LENGTH - 19))
+        for url in invalid:
+            with self.subTest(url=url if not isinstance(url, str) else url[:80]):
+                with self.assertRaises(ValueError) as caught:
+                    protocol.validate_url(url)
+                self.assertEqual(str(caught.exception), protocol.INVALID_URL_ERROR)
+                with self.assertRaises(ValueError):
+                    protocol.url_request_message(url, legacy.TOKEN)
+                with self.assertRaises(ValueError):
+                    protocol.parse_request({'action': 'open_url', 'url': url, 'token': legacy.TOKEN})
+        self.assertEqual(len('https://example.com/' + 'x' * (protocol.MAX_URL_LENGTH - 20)),
+                         protocol.MAX_URL_LENGTH)
+
+    def test_longest_url_request_fits_the_legacy_message_limit(self):
+        url = 'https://example.com/' + '%' * (protocol.MAX_URL_LENGTH - 20)
+        message = protocol.url_request_message(url, legacy.TOKEN, protocol_version=2)
+        connection = MemoryConnection()
+        protocol.send_message(connection, message)
+        self.assertLess(len(connection.sent), protocol.MAX_MESSAGE_BYTES // 2 + 512)
+        self.assertEqual(legacy.read_message(MemoryConnection(connection.sent)), message)
+
+    def test_url_request_client_checks_before_connecting(self):
+        with patch.object(vscode.socket, 'socket', side_effect=AssertionError('connected')):
+            with self.assertRaises(ValueError):
+                vscode.open_url_request('tcp:127.0.0.1:9', 'file:///etc/passwd', legacy.TOKEN)
+            with self.assertRaises(ValueError):
+                vscode.open_url_request('tcp:localhost:9', URL, legacy.TOKEN)
+            with self.assertRaisesRegex(RuntimeError, 'credentials'):
+                vscode.open_url_request('tcp:127.0.0.1:9', URL, None)
+
+    def test_unreachable_url_bridge_reports_a_connection_error(self):
+        listener = socket.socket(socket.AF_INET)
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+        listener.close()
+        with self.assertRaises(RuntimeError) as caught:
+            vscode.open_url_request(f'tcp:127.0.0.1:{port}', URL, legacy.TOKEN)
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+        self.assertNotIn('ONE-TIME', str(caught.exception))
 
     def test_unsupported_or_malformed_request_versions_fail_closed(self):
         for version in (0, 3, -1, 999, True, False, '1', 1.0, None, [], {}):

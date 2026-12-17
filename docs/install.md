@@ -43,7 +43,7 @@ The installer creates these connections:
 | `~/.local/share/applications/kitty.desktop` | Desktop mode: menu entry running `kitty -1`, so all windows share one kitty process |
 | `~/.tmux.conf` | Sources shared tmux settings, then personal overrides |
 | `~/.config/tmux/shortcuts.py` | Link to `bin/shortcuts.py` |
-| `~/.bashrc` | Appended line sourcing `config/prompt.bash`, which starts Oh My Posh with `config/oh-my-posh.omp.json` |
+| `~/.bashrc` | Appended line sourcing `config/prompt.bash`, which starts Oh My Posh with `config/oh-my-posh.omp.json` and, in SSH shells, puts the `xdg-open` stand-in (`dalftui/linux/path`) first on `PATH` |
 
 The `~/.bashrc` line is added once, after the existing content, and marked
 `# dalftui: Oh My Posh prompt`; the rest of the file is kept. Remove your own
