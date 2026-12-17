@@ -47,7 +47,10 @@ The installer creates these connections:
 
 The `~/.bashrc` line is added once, after the existing content, and marked
 `# dalftui: Oh My Posh prompt`; the rest of the file is kept. Remove your own
-`oh-my-posh init` line to avoid initializing the prompt twice.
+`oh-my-posh init` line to avoid initializing the prompt twice. A later install
+rewrites a marked line that sources another dalftui prompt, such as one from an
+older configuration directory, and refuses to continue when the line after the
+marker is not a dalftui prompt line: restore it or delete both lines.
 
 When the `code` command or `~/.config/Code` exists, the desktop mode sets
 `terminal.integrated.fontFamily` and `terminal.integrated.fontSize` in VS Code's
@@ -457,7 +460,7 @@ when it differs:
 | `OK` | Install would leave it as it is |
 | `Missing` | Install would create it |
 | `Differs` | Install would replace or update it, for example `(links to /other/checkout)` or `(mode is server, checking desktop)` |
-| `Edited` | A dalftui loader or profile block was edited; install refuses to replace it |
+| `Edited` | A dalftui loader, profile block or prompt block was edited; install refuses to replace it |
 | `Requires` | A dependency is missing |
 
 The personal `local.conf` files are reported only when absent; their content is

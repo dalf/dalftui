@@ -131,6 +131,10 @@ class RefusedPath(ValueError):
     """A directory or special file stands where install would write; install refuses to replace it."""
 
 
+class EditedPrompt(ValueError):
+    """The line after a prompt marker is not a dalftui prompt loader; install refuses to guess."""
+
+
 def snapshot(path):
     if path.is_symlink():
         return Snapshot('link', os.readlink(path))
@@ -325,25 +329,61 @@ def dependencies(profile='desktop'):
             raise RuntimeError(f'{name} {minimum[0]}.{minimum[1]} or newer is required.{detected}')
 
 
-def rc_with_prompt(paths, previous, loader_name):
-    """Append the managed prompt line once, keeping the rest of ~/.bashrc or ~/.zshrc."""
-    content = previous.value if previous and previous.kind == 'file' else b''
-    if PROMPT_MARKER.encode() in content:
-        return content
-    if content and not content.endswith(b'\n'):
-        content += b'\n'
+# A loader line of any dalftui installation: another config directory, or the other shell's prompt.
+PROMPT_LOADER = re.compile(rb"\[ -f (.+/dalftui/config/prompt\.(?:bash|zsh)'?) \] && \. \1\r?\n?")
+
+
+def prompt_loader(paths, loader_name):
     loader = shlex.quote(str(paths.root / 'config' / loader_name))
-    return content + f'{PROMPT_MARKER}\n[ -f {loader} ] && . {loader}\n'.encode()
+    return f'[ -f {loader} ] && . {loader}'.encode()
+
+
+def prompt_blocks(content):
+    """Yield the index of each prompt marker line and the line after it, b'' at the end of the file."""
+    lines = content.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.rstrip(b'\r\n') == PROMPT_MARKER.encode():
+            yield index, lines[index + 1] if index + 1 < len(lines) else b''
+
+
+def prompt_state(content, loader):
+    """Say whether ~/.bashrc or ~/.zshrc content has the prompt block: current, outdated, edited or missing."""
+    following = [line for _, line in prompt_blocks(content)]
+    if not following:
+        return 'missing'
+    if not all(PROMPT_LOADER.fullmatch(line) for line in following):
+        return 'edited'
+    return 'current' if all(line.rstrip(b'\r\n') == loader for line in following) else 'outdated'
+
+
+def rc_with_prompt(paths, previous, loader_name):
+    """Return ~/.bashrc or ~/.zshrc with the prompt block, keeping the rest of the file.
+
+    The block is appended when missing, and a loader line sourcing another dalftui prompt is
+    rewritten in place. Raises EditedPrompt when the line after a marker is not a loader line.
+    """
+    content = previous.value if previous and previous.kind == 'file' else b''
+    loader = prompt_loader(paths, loader_name)
+    state = prompt_state(content, loader)
+    if state == 'edited':
+        raise EditedPrompt()
+    if state == 'missing':
+        if content and not content.endswith(b'\n'):
+            content += b'\n'
+        return content + PROMPT_MARKER.encode() + b'\n' + loader + b'\n'
+    lines = content.splitlines(keepends=True)
+    for index, line in prompt_blocks(content):
+        lines[index + 1] = loader + line[len(line.rstrip(b'\r\n')):]
+    return b''.join(lines)
 
 
 def rc_without_prompt(content):
     """Remove each marker line that is followed by its prompt loader line."""
     lines = content.splitlines(keepends=True)
-    loader = re.compile(rb"\[ -f (.+/dalftui/config/prompt\.(?:bash|zsh)'?) \] && \. \1\r?\n?")
     kept, index = [], 0
     while index < len(lines):
         if (lines[index].rstrip(b'\r\n') == PROMPT_MARKER.encode() and index + 1 < len(lines)
-                and loader.fullmatch(lines[index + 1])):
+                and PROMPT_LOADER.fullmatch(lines[index + 1])):
             index += 2
         else:
             kept.append(lines[index])
@@ -557,7 +597,7 @@ def plan(paths, repo, profile, azerty):
                     ('kitty-desktop', paths.kitty_desktop, Snapshot('file', KITTY_DESKTOP))]
     # A symlinked ~/.bashrc or ~/.zshrc is replaced like other managed paths, keeping its content.
     rc, loader_name = (paths.zshrc, 'prompt.zsh') if profile == 'macos' else (paths.bashrc, 'prompt.bash')
-    refused = {}
+    refused, edited = {}, set()
 
     def computed(role, path, wanted):
         """Add the entry whose wanted content depends on what path holds now."""
@@ -565,6 +605,11 @@ def plan(paths, repo, profile, azerty):
             desired.append((role, path, wanted()))
         except RefusedPath as error:
             refused[path] = str(error)
+            desired.append((role, path, None))
+        except EditedPrompt:
+            refused[path] = (f'Managed prompt block was edited: {path}. Restore the line after '
+                             f'"{PROMPT_MARKER}", or delete both lines.')
+            edited.add(path)
             desired.append((role, path, None))
 
     def merged(target, content):
@@ -592,7 +637,7 @@ def plan(paths, repo, profile, azerty):
     entries = []
     for role, path, wanted in desired:
         if wanted is None:
-            entries.append(Planned(role, path, None, None, refused[path]))
+            entries.append(Planned(role, path, None, None, refused[path], edited=path in edited))
             continue
         try:
             previous = snapshot(path)
@@ -664,6 +709,8 @@ def drift(profile, azerty, entry):
     """Return the status and short reason that check prints for a planned entry."""
     if not entry.changed:
         return 'OK', None
+    if entry.edited and entry.role == 'rc':
+        return 'Edited', f'the line after "{PROMPT_MARKER}" is not the prompt loader'
     if entry.edited:
         return 'Edited', 'changed after install; move overrides to local.conf'
     if entry.previous is None and not entry.error:
@@ -680,8 +727,11 @@ def difference(profile, azerty, entry):
         return vscode_drift(entry.path)
     if role == 'rc':
         target = snapshot(entry.path.resolve())  # Install keeps the content of a linked rc.
-        if PROMPT_MARKER.encode() not in (target.value if target and target.kind == 'file' else b''):
+        content = target.value if target and target.kind == 'file' else b''
+        if not any(prompt_blocks(content)):
             return 'prompt block missing'
+        if content != entry.wanted.value:
+            return 'prompt block outdated'
     if previous.kind == 'link':
         return f'links to {previous.value}' + ('' if entry.wanted.kind == 'link' else '; install writes a file')
     reason = 'content differs'

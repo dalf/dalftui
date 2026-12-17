@@ -342,6 +342,30 @@ class PromptTests(DisposableSetup):
         self.assertIn('Already installed', output.getvalue())
         self.assertEqual(self.paths.bashrc.stat().st_mtime_ns, before)
 
+    def test_outdated_loader_line_is_rewritten_in_place(self):
+        old = "[ -f '/old/home/.config/dalftui/config/prompt.zsh' ] && . '/old/home/.config/dalftui/config/prompt.zsh'"
+        self.paths.bashrc.write_bytes(f'alias a=b\r\n{setup.PROMPT_MARKER}\r\n{old}\r\nalias c=d\n'.encode())
+        self.install(profile='server')
+        loader = setup.prompt_loader(self.paths, 'prompt.bash').decode()
+        self.assertEqual(self.paths.bashrc.read_bytes(),
+                         f'alias a=b\r\n{setup.PROMPT_MARKER}\r\n{loader}\r\nalias c=d\n'.encode())
+        with redirect_stdout(io.StringIO()):
+            setup.uninstall(self.paths)
+        self.assertEqual(self.paths.bashrc.read_bytes(), b'alias a=b\r\nalias c=d\n')
+
+    def test_edited_block_is_refused_and_kept(self):
+        loader = setup.prompt_loader(self.paths, 'prompt.bash').decode()
+        for content in (f'alias a=b\n{setup.PROMPT_MARKER}\n',
+                        f'{setup.PROMPT_MARKER}\nalias a=b\n',
+                        f'{setup.PROMPT_MARKER}\n# {loader}\n',
+                        f'{setup.PROMPT_MARKER}\n{loader}\n{setup.PROMPT_MARKER}\n'):
+            with self.subTest(content=content):
+                self.paths.bashrc.write_text(content)
+                with self.assertRaisesRegex(ValueError, 'Managed prompt block was edited: .*bashrc'):
+                    self.install(profile='server')
+                self.assertEqual(self.paths.bashrc.read_text(), content)
+                self.assertFalse(self.paths.root.exists())
+
     def test_missing_bashrc_is_created(self):
         self.install(profile='server')
         self.assertIn(setup.PROMPT_MARKER, self.paths.bashrc.read_text())
@@ -1591,6 +1615,20 @@ class CheckTests(DisposableSetup):
         self.paths.bashrc.unlink()
         self.paths.bashrc.symlink_to(store)
         self.assertIn(f'Differs: {self.paths.bashrc} (links to {store}; install writes a file)', self.check()[1])
+
+    def test_prompt_block_states(self):
+        self.install()
+        installed = self.paths.bashrc.read_text()
+        loader = setup.prompt_loader(self.paths, 'prompt.bash').decode()
+        self.paths.bashrc.write_text(installed.replace(loader, ''))
+        status, lines = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn(f'Edited: {self.paths.bashrc} (the line after "{setup.PROMPT_MARKER}" '
+                      'is not the prompt loader)', lines)
+        self.paths.bashrc.write_text(installed.replace('prompt.bash', 'prompt.zsh'))
+        self.assertIn(f'Differs: {self.paths.bashrc} (prompt block outdated)', self.check()[1])
+        self.paths.bashrc.write_text(installed)
+        self.assertEqual(self.check()[0], 0)
 
     def test_changed_vscode_font_is_named(self):
         self.vscode_present.return_value = True
