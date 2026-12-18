@@ -204,16 +204,32 @@ not help the server notice the sleep; see `ClientAliveInterval` above.
 When a session that ran for at least ten seconds ends with status 255, its
 connection was lost (or ended with the `~.` escape), and the window reconnects by
 itself after a short countdown: **Enter** reconnects at once and **q** closes
-the window. Failed attempts wait longer each time (5, 10, 20, then 30 seconds);
-after about five minutes the window asks instead. The ten seconds include the
-session's own login, so a login that waits that long and then fails also counts
-as lost; only a reconnected session that lasts three minutes, longer than an
-OpenSSH server waits for a login, starts the waits over. Each attempt starts a new
-editor bridge and, when your configuration leaves `ConnectTimeout` unset, gives
-up on an unreachable host after ten seconds. Preparing that bridge, login
-included, may take three minutes on a reconnect; a server that stalls longer
-after the login counts as a failed attempt. While a connection freezes, **Enter,
-then `~.`** ends it at once (with your configured `EscapeChar`).
+the window. Failed attempts wait longer each time (5, 10, 20, then 30 seconds).
+After about five minutes the window asks instead: no new attempt starts once the
+waits and the attempts would exceed 300 seconds, but one already running
+finishes. That is usually 8 attempts at an unreachable host, or 12 at one that
+refuses at once. The exact rules are in
+[dalftui/reconnect.py](../dalftui/reconnect.py):
+
+- The ten seconds include the session's own login, so a login that waits that
+  long and then fails also counts as lost.
+- Only a reconnected session that lasts three minutes, longer than an OpenSSH
+  server waits for a login, starts the waits and the five minutes over. The time
+  in shorter sessions is not counted, so a network that keeps dropping them can
+  reconnect for longer, up to 12 times.
+- Each attempt starts a new editor bridge and, when your configuration leaves
+  `ConnectTimeout` unset, gives up on an unreachable host after ten seconds;
+  removing that bridge from the server may take ten more.
+- Preparing the bridge, login included, may take three minutes on a reconnect; a
+  server that stalls longer after the login counts as a failed attempt. This is
+  the slowest case: the question can then come after up to about eight and a half
+  minutes.
+
+While a connection freezes, **Enter, then `~.`** ends it at once (with your
+configured `EscapeChar`). **Ctrl+C** while an attempt is connecting or asks for a
+password cancels it: the first connection closes the window, a reconnect asks.
+Right after a session has ended, it only skips the cleanup on the server; during
+the countdown or at the question, it closes the window.
 
 What a reconnect opens depends on the mode. With remote tmux, the window resumes
 its own session without a question when only its earlier, stale client still

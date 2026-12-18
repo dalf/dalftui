@@ -515,6 +515,7 @@ SSH keys and credentials remain outside the repository.
 | [packages/](packages/) | Platform package lists used by bootstrap |
 | `bin/` | Public command launchers |
 | `dalftui/ssh.py` | Shared SSH and connection orchestration |
+| `dalftui/reconnect.py` | Rules for reconnecting a lost SSH window |
 | `dalftui/host_picker.py` | Shared picker layout, filtering, and navigation |
 | `dalftui/vscode.py` | Editor launching and bridge lifecycle |
 | `dalftui/linux/`, `dalftui/windows/` | Integration for the target environment |

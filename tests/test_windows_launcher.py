@@ -32,6 +32,7 @@ class SharedLauncherTests(unittest.TestCase):
         self.checkout = self.root / "checkout's $cash ; & é"
         for relative in ('bin/ssh_picker.py', 'bin/vscode.py', 'bridge_protocol.py', 'bin/tmux-start.sh',
                          'dalftui/__init__.py', 'dalftui/ssh.py', 'dalftui/vscode.py', 'dalftui/host_picker.py',
+                         'dalftui/reconnect.py',
                          'dalftui/linux/__init__.py', 'dalftui/linux/ssh_picker.py',
                          'dalftui/linux/remote_bootstrap.py', 'dalftui/linux/tmux-start.sh',
                          'dalftui/linux/ops.py', 'dalftui/linux/package-status.sh', 'dalftui/linux/system-status.sh',

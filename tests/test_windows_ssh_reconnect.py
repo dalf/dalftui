@@ -18,7 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from dalftui import ssh as picker
+from dalftui import reconnect
 from dalftui.linux import ssh_picker as linux_ssh
+from dalftui.reconnect import Action, Attempt, End, ReconnectPolicy
 from dalftui.windows import ssh as windows_ssh
 
 UNSET = picker.UNSET_PROBE_VALUE
@@ -63,14 +65,119 @@ class Clock:
         return self.now
 
 
+def session(status, lasted):
+    return Attempt(End.SESSION, status, lasted)
+
+
+FAILED = Attempt(End.FAILED, 1)
+
+
+class ReconnectPolicyTests(unittest.TestCase):
+    """The rules alone: no ssh, terminal, clock or mock."""
+    @staticmethod
+    def decide(*steps, interactive=True):
+        """Feed (attempt, overhead) steps to a new window; return the decisions.
+
+        Going on after ASK or GIVE_UP is the user answering r."""
+        policy, decisions = ReconnectPolicy(), []
+        for attempt, overhead in steps:
+            decision = policy.after(attempt, overhead, interactive=interactive)
+            decisions.append(decision.delay or decision.action)
+        return decisions
+
+    def until_it_asks(self, attempt, overhead):
+        """Lose a session, then repeat attempt; return the waits and the seconds outside sessions."""
+        policy, waits, outside = ReconnectPolicy(), [], 0
+        decision = policy.after(session(255, 60), 0)
+        while decision.action is Action.RECONNECT:
+            self.assertLess(len(waits), 100, 'the automatic attempts are not bounded')
+            waits.append(decision.delay)
+            outside += decision.delay + overhead
+            decision = policy.after(attempt, overhead)
+        self.assertIs(decision.action, Action.GIVE_UP)
+        self.assertEqual(decision.failures, len(waits))
+        # Answering r gives a full budget again.
+        self.assertEqual(policy.after(FAILED, 0), reconnect.Decision(Action.RECONNECT, 5))
+        return waits, outside
+
+    def test_one_attempt(self):
+        cancelled, invalid = Attempt(End.CANCELLED, 130), Attempt(End.INVALID, 1)
+        for attempt, first, later in (
+                (session(0, 600), Action.CLOSE, Action.CLOSE),
+                (session(0, 1), Action.CLOSE, Action.CLOSE),
+                (session(255, 10), 3, 5),
+                (session(255, 9.9), Action.ASK, 5),
+                (session(255, 180), 3, 3),
+                (session(23, 600), Action.ASK, Action.ASK),
+                # The remote shell's own 130 is not a Ctrl+C here.
+                (session(130, 5), Action.ASK, Action.ASK),
+                (FAILED, Action.ASK, 5),
+                (invalid, Action.ASK, Action.ASK),
+                (cancelled, Action.CLOSE, Action.ASK)):
+            with self.subTest(attempt=attempt):
+                self.assertEqual(self.decide((attempt, 0)), [first])
+                self.assertEqual(self.decide((session(255, 60), 0), (attempt, 0)), [3, later])
+
+    def test_without_a_terminal_it_asks(self):
+        self.assertEqual(self.decide((session(255, 600), 0), interactive=False), [Action.ASK])
+
+    def test_nothing_reconnects_by_itself_before_a_stable_session(self):
+        self.assertEqual(self.decide((FAILED, 0), (FAILED, 0), (session(255, 2), 0), (session(255, 60), 0),
+                                     (FAILED, 0)),
+                         [Action.ASK, Action.ASK, Action.ASK, 5, 10])
+
+    def test_only_a_long_session_or_the_user_starts_the_waits_over(self):
+        lost = (session(255, 60), 0)
+        self.assertEqual(self.decide(lost, (FAILED, 0), (session(255, 179), 0), (session(255, 180), 0)),
+                         [3, 5, 10, 3])
+        self.assertEqual(self.decide(lost, (FAILED, 0), (session(23, 5), 0), (FAILED, 0)),
+                         [3, 5, Action.ASK, 5])
+
+    def test_a_long_session_also_starts_the_budget_over(self):
+        # 200 + 150 s of failed attempts would exceed one budget.
+        self.assertEqual(self.decide((session(255, 60), 0), (FAILED, 200), (session(255, 180), 0), (FAILED, 150)),
+                         [3, 5, 3, 5])
+
+    def test_the_waits_and_slow_attempts_share_one_budget(self):
+        # A refused connection, an unreachable host, a login prompt nobody answers until
+        # the server's 120 s limit, and a server that stalls until the preparation deadline.
+        for overhead, attempts, seconds in ((0, 12, 278), (15, 8, 278), (121, 3, 381), (192, 2, 392)):
+            with self.subTest(overhead=overhead):
+                waits, outside = self.until_it_asks(FAILED, overhead)
+                self.assertEqual((len(waits), outside), (attempts, seconds))
+        for overhead in range(0, reconnect.SLEPT_SECONDS, 7):
+            waits, outside = self.until_it_asks(FAILED, overhead)
+            # Only the attempt that was running when the budget ended exceeds it.
+            self.assertLessEqual(outside, reconnect.RECONNECT_BUDGET_SECONDS + overhead)
+
+    def test_time_in_a_session_is_not_spent_but_its_attempts_stay_bounded(self):
+        # An unstable network that keeps dropping sessions after two minutes.
+        waits, _ = self.until_it_asks(session(255, 130), 0)
+        self.assertEqual(len(waits), 12)
+
+    def test_a_sleep_during_an_attempt_is_not_spent_but_its_attempt_counts(self):
+        # 3 + 200 + 5 + 10 + 15 + 20 s are spent; the eight hours are not.
+        self.assertEqual(self.decide((session(255, 60), 0), (FAILED, 200), (FAILED, 8 * 3600), (FAILED, 15)),
+                         [3, 5, 10, 20])
+        # Attempts that only look like a sleep, on a very slow computer, still end.
+        for overhead in (reconnect.SLEPT_SECONDS, 8 * 3600):
+            waits, _ = self.until_it_asks(FAILED, overhead)
+            self.assertEqual(len(waits), 12)
+        # The longest attempt that is possible without a sleep is spent.
+        waits, _ = self.until_it_asks(FAILED, 210)
+        self.assertEqual(len(waits), 2)
+
+
 class ReconnectTests(unittest.TestCase):
     def connect(self, sessions, *, observed=None, keys=(), answers=('',), tty=True,
-                prepared=True, keepalive='', mode='normal', check=None, cleanup_effect=None):
+                prepared=True, keepalive='', mode='normal', check=None, cleanup_effect=None,
+                clock=None):
         """Run connect() with each session given as (status, seconds) or an exception.
 
-        A session entry that is an exception is raised by prepare instead.
+        A session entry that is an exception is raised by prepare instead, after
+        the seconds given with it, if any.
         """
-        clock = Clock()
+        clock = clock or Clock()
         terminal = FakeTerminal(clock, keys)
         sessions = list(sessions)
         calls = {'run': [], 'prepare': [], 'bridges': []}
@@ -91,8 +198,11 @@ class ReconnectTests(unittest.TestCase):
 
         def prepare(*args, **kwargs):
             calls['prepare'].append((args, kwargs))
-            if isinstance(sessions[0], BaseException):
-                raise sessions.pop(0)
+            error, seconds = sessions[0] if isinstance(sessions[0], tuple) else (sessions[0], 0)
+            if isinstance(error, BaseException):
+                sessions.pop(0)
+                clock.now += seconds
+                raise error
             return prepared
 
         def run(command, **_kwargs):
@@ -181,20 +291,11 @@ class ReconnectTests(unittest.TestCase):
                 self.assertEqual(len(result.run), 1)
                 result.prompt.assert_not_called()
 
-    def test_failed_reconnects_back_off_then_ask(self):
-        delays = []
-
-        def countdown(_terminal, delay):
-            delays.append(delay)
-            return True
-
-        failures = len(picker.RECONNECT_DELAYS)
-        sessions = [(255, 60)] + [RuntimeError('unreachable')] * (failures // 2) + \
-                   [(255, 1)] * (failures - failures // 2)
-        with patch.object(picker, 'countdown', side_effect=countdown):
-            result = self.connect(sessions)
-        self.assertEqual(delays, list(picker.RECONNECT_DELAYS))
-        self.assertGreaterEqual(sum(delays), 290)
+    def test_failed_reconnects_stop_after_the_budget_and_ask(self):
+        # Scripted failures take no time, so only the waits count here.
+        failures = 12
+        result = self.connect([(255, 60)] + [RuntimeError('unreachable')] * 6 + [(255, 0)] * 6)
+        self.assertEqual(round(sum(result.terminal.waits)), 3 + 5 + 10 + 20 + 8 * 30)
         self.assertEqual(result.status, 255)
         self.assertIn(f'Stopped reconnecting to prod after {failures} attempts.', result.output)
         self.assertIn('Could not reconnect to prod.', result.output)
@@ -203,25 +304,42 @@ class ReconnectTests(unittest.TestCase):
         self.assertEqual(len(result.bridges), failures + 1)
         self.assertEqual(result.cleanup.call_count, failures + 1)
 
-    def test_a_long_session_resets_the_backoff(self):
-        delays = []
-        with patch.object(picker, 'countdown',
-                          side_effect=lambda _terminal, delay: delays.append(delay) or True):
-            result = self.connect([(255, 60), (255, 1), (255, 1), (255, 600), (0, 5)])
-        self.assertEqual(result.status, 0)
-        self.assertEqual(delays, [3, 5, 10, 3])
+    def test_time_spent_preparing_and_cleaning_up_uses_the_budget(self):
+        # An unreachable host: 10 s to give up connecting, then 5 s for the cleanup SSH.
+        clock = Clock()
 
-    def test_a_short_reconnected_session_never_resets_the_backoff(self):
-        # Its duration includes the session's own login, which a server can hold
-        # open for two minutes at a password prompt, so the attempts stay bounded.
-        delays = []
-        with patch.object(picker, 'countdown',
-                          side_effect=lambda _terminal, delay: delays.append(delay) or True):
-            result = self.connect([(255, 60)] + [(255, 130)] * len(picker.RECONNECT_DELAYS))
-        self.assertEqual(delays, list(picker.RECONNECT_DELAYS))
-        self.assertEqual(result.status, 255)
+        def cleanup(*_args):
+            clock.now += 5
+        unreachable = [(RuntimeError('unreachable'), 10)] * 8
+        result = self.connect([(255, 60), *unreachable], cleanup_effect=cleanup, clock=clock)
+        self.assertIn('Stopped reconnecting to prod after 8 attempts.', result.output)
+        # From the first countdown to the question; the first cleanup came before it.
+        self.assertEqual(round(clock.now - 1000 - 60 - 5), 278)
+
+    def test_time_in_short_reconnected_sessions_does_not_use_the_budget(self):
+        result = self.connect([(255, 60)] + [(255, 130)] * 12)
+        self.assertIn('Stopped reconnecting to prod after 12 attempts.', result.output)
+        # Each of them did reconnect.
         self.assertNotIn('Could not reconnect', result.output)
         result.prompt.assert_called_once()
+
+    def test_the_session_lasts_only_as_long_as_its_ssh(self):
+        clock = Clock()
+
+        def prepare(*_args, **_kwargs):
+            clock.now += 60
+            return False
+
+        def run(command, **_kwargs):
+            clock.now += 2
+            return subprocess.CompletedProcess(command, 255)
+        connection = picker.Connection('prod', 'alice', {}, 'tcp', {'host_label': 'alice@prod'},
+                                       ALL_UNSET, FakeTerminal(clock))
+        with (patch.object(picker, 'prepare_editor_credentials', side_effect=prepare),
+              patch.object(picker.subprocess, 'run', side_effect=run),
+              patch.object(picker.time, 'monotonic', clock)):
+            # A slow login before a short session does not make that session stable.
+            self.assertEqual(connection.attempt(True), session(255, 2))
 
     def test_ctrl_c_during_cleanup_still_reconnects_a_lost_session(self):
         # The frozen session took Ctrl+C as plain bytes; the next one reaches
@@ -235,6 +353,40 @@ class ReconnectTests(unittest.TestCase):
         result = self.connect([(255, 2)], cleanup_effect=[KeyboardInterrupt()])
         self.assertEqual(result.status, 255)
         result.prompt.assert_called_once()
+
+    def test_ctrl_c_cancels_until_ssh_exits_then_only_shortens_the_cleanup(self):
+        cancelled, ended = Attempt(End.CANCELLED, 130), Attempt(End.SESSION, 255, 60)
+        for moment, expected in (('prepare', cancelled), ('ssh', cancelled),
+                                 ('close', ended), ('cleanup', ended)):
+            for reconnecting in (False, True):
+                with self.subTest(moment=moment, reconnecting=reconnecting):
+                    clock = Clock()
+
+                    def interrupt(now, moment=moment):
+                        if now == moment:
+                            raise KeyboardInterrupt
+
+                    def run(command, clock=clock, interrupt=interrupt, **_kwargs):
+                        interrupt('ssh')
+                        clock.now += 60
+                        return subprocess.CompletedProcess(command, 255)
+                    bridge = MagicMock()
+                    bridge.__enter__.return_value = bridge
+                    bridge.__exit__.side_effect = lambda *_args, interrupt=interrupt: interrupt('close')
+                    connection = picker.Connection('prod', 'alice', {}, 'tcp', {'host_label': 'alice@prod'},
+                                                   ALL_UNSET, FakeTerminal(clock))
+                    with (patch.object(picker, 'EditorBridge', return_value=bridge),
+                          patch.object(picker, 'prepare_editor_credentials',
+                                       side_effect=lambda *_args, interrupt=interrupt, **_kwargs:
+                                       interrupt('prepare') or True),
+                          patch.object(picker, 'ssh_command', return_value=['ssh']),
+                          patch.object(picker.subprocess, 'run', side_effect=run),
+                          patch.object(picker.time, 'monotonic', clock),
+                          patch.object(picker, 'cleanup_editor_bridge',
+                                       side_effect=lambda *_args, interrupt=interrupt:
+                                       interrupt('cleanup')) as cleanup):
+                        self.assertEqual(connection.attempt(reconnecting), expected)
+                    cleanup.assert_called_once()
 
     def test_fast_failures_and_other_statuses_ask_and_keep_the_status(self):
         for sessions, status in (([(255, 2)], 255), ([(23, 600)], 23), ([(1, 1)], 1),
@@ -305,9 +457,9 @@ class ReconnectTests(unittest.TestCase):
                 self.assertEqual(self.added_options(second), keepalive + timeout)
                 # Preparation logs in first, so it has the session's keepalives; only a reconnect
                 # also bounds it as a whole.
-                self.assertEqual(result.prepare[0][1].get('ssh_options', []), keepalive)
-                self.assertNotIn('deadline', result.prepare[0][1])
-                self.assertEqual(result.prepare[1][1].get('ssh_options', []), keepalive + timeout)
+                self.assertEqual(result.prepare[0][1]['ssh_options'], keepalive)
+                self.assertIsNone(result.prepare[0][1]['deadline'])
+                self.assertEqual(result.prepare[1][1]['ssh_options'], keepalive + timeout)
                 self.assertEqual(result.prepare[1][1]['deadline'], picker.RECONNECT_PREPARE_SECONDS)
 
     def test_a_preparation_past_its_deadline_is_stopped_and_reported(self):

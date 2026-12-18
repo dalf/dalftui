@@ -22,6 +22,7 @@ needed. Representative layout:
 .
 ├── dalftui/
 │   ├── ssh.py
+│   ├── reconnect.py
 │   ├── host_picker.py
 │   ├── vscode.py
 │   ├── linux/
@@ -83,7 +84,10 @@ needed. Representative layout:
 ```
 
 [dalftui/ssh.py](../dalftui/ssh.py) owns shared host/tag/login evaluation, picker dispatch,
-SSH arguments, and connection orchestration. [dalftui/host_picker.py](../dalftui/host_picker.py)
+SSH arguments, and connection orchestration. [dalftui/reconnect.py](../dalftui/reconnect.py)
+holds only the rules for what follows an attempt (close, wait and reconnect, or ask) and
+runs nothing, so `ReconnectPolicyTests` checks a rule without mocks; `Connection` in
+`ssh.py` makes the attempts and carries out the decisions. [dalftui/host_picker.py](../dalftui/host_picker.py)
 owns the responsive grid, filtering, and navigation; platform adapters handle console I/O.
 [dalftui/vscode.py](../dalftui/vscode.py)
 owns URI construction, editor launching, both Unix and TCP bridge transports,

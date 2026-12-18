@@ -43,8 +43,10 @@ not establish compatibility when their meaning or bootstrap behavior changes.
 ## Implementation layout
 
 - Shared SSH behavior belongs in [dalftui/ssh.py](dalftui/ssh.py): host/tag/login
-  evaluation, picker dispatch, SSH arguments, and connection orchestration. Shared editor
-  behavior belongs in [dalftui/vscode.py](dalftui/vscode.py): URIs, launching,
+  evaluation, picker dispatch, SSH arguments, and connection orchestration. The rules for
+  what follows each attempt (close, reconnect, or ask) belong in
+  [dalftui/reconnect.py](dalftui/reconnect.py), which runs nothing: no ssh, clock, input, or
+  output. Shared editor behavior belongs in [dalftui/vscode.py](dalftui/vscode.py): URIs, launching,
   both bridge transports, authentication, and lifecycle handling.
 - Local operating-system integration belongs in `dalftui/linux/` or
   `dalftui/windows/`. Placement describes the target environment, not which

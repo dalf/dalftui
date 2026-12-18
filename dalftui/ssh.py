@@ -2,6 +2,7 @@
 """Pick an SSH host, using remote tmux and a VS Code bridge when installed."""
 import argparse
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 import fnmatch
 import glob
@@ -26,6 +27,7 @@ from bridge_protocol import SOCKET_ENV, TOKEN_ENV
 from .linux import remote_bootstrap
 from .linux import ops
 from .host_picker import HostAction
+from .reconnect import Action, Attempt, End, ReconnectPolicy
 from .vscode import EditorBridge
 
 SSH_CONFIG = Path.home() / '.ssh/config'
@@ -48,19 +50,10 @@ RECONNECT_TIMEOUT_OPTION = ('connecttimeout', 'ConnectTimeout', '10')
 UNSET_PROBE_VALUE = '987654'
 PROBED_KEYS = ('serveraliveinterval', 'serveralivecountmax', 'connecttimeout', 'escapechar')
 
-# A session that lasted this long proves that the host, login and keys work, so
-# a later 255 (connection lost) reconnects by itself.
-STABLE_SESSION_SECONDS = 10
-# The session's own login counts in its duration, and OpenSSH servers wait up to
-# 120 s (LoginGraceTime) for it, so only a longer reconnected session clears the
-# count of failed attempts; the automatic attempts stay bounded.
-BACKOFF_RESET_SECONDS = 180
 # Keepalives end a reconnect's bridge preparation on a dead path, but not on a live server
 # that stalls after login (a hung home, a blocking rc file), which would stop the reconnect
 # loop. Its login, which this includes, may take LoginGraceTime too, so the bound is longer.
 RECONNECT_PREPARE_SECONDS = 180
-# Seconds before each automatic attempt; about five minutes in all, then ask.
-RECONNECT_DELAYS = (3, 5, 10, 20) + (30,) * 9
 TAB_KEY_BYTES = 8
 
 
@@ -700,108 +693,111 @@ class Connection:
         self.escape = escape_sequence(observed)
         # Names this tab's tmux client on the server, across reconnects.
         self.tab_key = secrets.token_hex(TAB_KEY_BYTES)
-        self.ended = None
+
+    @contextmanager
+    def editor_bridge(self, ssh_options, deadline):
+        """Yield this attempt's running bridge, or None when the server has no dalftui.
+
+        However the attempt ends, the bridge stops accepting and launching before the
+        potentially slow SSH that removes its credentials from the server."""
+        bridge = EditorBridge(self.destination, self.env, self.transport)
+        prepared = None  # Unknown until preparation returns: a failed one may leave files.
+        try:
+            prepared = prepare_editor_credentials(self.host, self.login, bridge, self.env,
+                                                  check_installation=True, ssh_options=ssh_options,
+                                                  deadline=deadline)
+            if prepared:
+                with bridge:
+                    yield bridge
+            else:
+                yield None
+        finally:
+            if prepared is not False:
+                cleanup_editor_bridge(self.host, self.login, bridge, self.env)
 
     def attempt(self, reconnect):
-        """Return the session's status and duration; raise when setup fails."""
-        host, login, env = self.host, self.login, self.env
-        timeout = self.connect_timeout if reconnect else []
+        """Open one session and return how it ended, reporting a setup failure.
+
+        Ctrl+C cancels the attempt until ssh exits. After that it only cuts the
+        cleanup short, which waits on a lost network: the session's end stands."""
+        options = self.keepalive + (self.connect_timeout if reconnect else [])
         command = dict(self.options, tab_key=self.tab_key)
         if reconnect:
             command['reconnect'] = True
-        if self.keepalive or timeout:
-            command['ssh_options'] = self.keepalive + timeout
-        # Preparation logs in first, so it gets the session's keepalives; only a reconnect,
+        if options:
+            command['ssh_options'] = options
+        # Preparation logs in first, so it gets the session's options; only a reconnect,
         # which nobody may be watching, also gets a deadline that ends a stall after login.
-        prepare = {'ssh_options': self.keepalive + timeout} if self.keepalive or timeout else {}
-        if reconnect:
-            prepare['deadline'] = RECONNECT_PREPARE_SECONDS
-        bridge = EditorBridge(self.destination, env, self.transport)
-        prepared = None
-        self.ended = None
+        deadline = RECONNECT_PREPARE_SECONDS if reconnect else None
+        ended = None
         try:
-            prepared = prepare_editor_credentials(host, login, bridge, env, check_installation=True,
-                                                  **prepare)
-            started = time.monotonic()
-            if prepared:
-                with bridge:
-                    status = subprocess.run(ssh_command(host, login, bridge, **command), env=env).returncode
-            else:
-                status = subprocess.run(ssh_command(host, login, **command), env=env).returncode
-            # Kept for a Ctrl+C that interrupts the cleanup below.
-            self.ended = status, time.monotonic() - started
-            return self.ended
-        finally:
-            # Stop accepting/launching before any potentially slow cleanup SSH.
-            if prepared is not False:
-                cleanup_editor_bridge(host, login, bridge, env)
+            with self.editor_bridge(options, deadline) as bridge:
+                forwarded = () if bridge is None else (bridge,)
+                started = time.monotonic()
+                status = subprocess.run(ssh_command(self.host, self.login, *forwarded, **command),
+                                        env=self.env).returncode
+                ended = Attempt(End.SESSION, status, time.monotonic() - started)
+        except KeyboardInterrupt:
+            return ended or Attempt(End.CANCELLED, 130)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            print(error, file=sys.stderr)
+            return Attempt(End.FAILED, 1)
+        except (EOFError, ValueError) as error:
+            print(error, file=sys.stderr)
+            return Attempt(End.INVALID, 1)
+        return ended
+
+    def announce(self, reconnect):
+        if reconnect:
+            # The dead session's tmux may have left its own title.
+            self.terminal.set_terminal_title(self.options['host_label'])
+        print(f'{"Reconnecting" if reconnect else "Connecting"} to {self.host} …', flush=True)
+
+    def report_lost_session(self):
+        print(f'\nConnection to {self.host} lost.')
+        if self.escape:
+            print(f'Tip: when a session freezes, press Enter, then {self.escape} to end it at once.')
+
+    def wait_to_reconnect(self, attempt, delay):
+        """Explain and count down; return False when the user closes instead."""
+        if attempt.stable:
+            print(reconnect_notice(self.host, self.options.get('mode', 'normal'),
+                                  self.options.get('check')))
+            if self.escape:
+                print(f'Ending a session with {self.escape} also reconnects; '
+                      'press q here to close the window.')
+        else:
+            print(f'\nCould not reconnect to {self.host}.')
+        return countdown(self.terminal, delay)
 
     def run(self):
-        reconnect = established = False
-        failures = 0
+        """Make attempts until one ends the window; return its status.
+
+        ReconnectPolicy decides what follows each one; this carries it out."""
+        policy = ReconnectPolicy()
+        reconnect = False
         while True:
-            if reconnect:
-                # The dead session's tmux may have left its own title.
-                self.terminal.set_terminal_title(self.options['host_label'])
-                print(f'Reconnecting to {self.host} …', flush=True)
-            else:
-                print(f'Connecting to {self.host} …', flush=True)
-            lost = stable = False
-            lasted = 0
-            try:
-                status, lasted = self.attempt(reconnect)
-                stable = lasted >= STABLE_SESSION_SECONDS
-                lost = status == 255
-            except KeyboardInterrupt:
-                if self.ended:
-                    # The session had ended; Ctrl+C stopped only the cleanup SSH,
-                    # which waits on a lost network, so the session's end decides.
-                    status, lasted = self.ended
-                    stable = lasted >= STABLE_SESSION_SECONDS
-                    lost = status == 255
-                elif not reconnect:
-                    return 130
-                else:
-                    # Cancelled while a reconnect asked for a password, for example.
-                    status = 130
-            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-                print(error, file=sys.stderr)
-                status, lost = 1, True
-            except (EOFError, ValueError) as error:
-                print(error, file=sys.stderr)
-                status = 1
-            if status == 0:
-                return 0
-            if status == 255:
+            self.announce(reconnect)
+            started = time.monotonic()
+            attempt = self.attempt(reconnect)
+            overhead = time.monotonic() - started - attempt.lasted
+            if attempt.status == 255:
                 # A dead remote tmux cannot restore the terminal modes it changed.
                 self.terminal.reset_terminal_modes()
-            if stable:
-                established = True
-            if stable and (not reconnect or lasted >= BACKOFF_RESET_SECONDS):
-                failures = 0
-            elif reconnect and lost:
-                failures += 1
-            if stable and lost:
-                print(f'\nConnection to {self.host} lost.')
-                if self.escape:
-                    print(f'Tip: when a session freezes, press Enter, then {self.escape} to end it at once.')
-            if lost and established and stdin_is_terminal() and failures < len(RECONNECT_DELAYS):
-                if not stable:
-                    print(f'\nCould not reconnect to {self.host}.')
-                else:
-                    print(reconnect_notice(self.host, self.options.get('mode', 'normal'),
-                                          self.options.get('check')))
-                    if self.escape:
-                        print(f'Ending a session with {self.escape} also reconnects; '
-                              'press q here to close the window.')
-                if not countdown(self.terminal, RECONNECT_DELAYS[failures]):
-                    return status
+            decision = policy.after(attempt, overhead, interactive=stdin_is_terminal())
+            if decision.action is Action.CLOSE:
+                return attempt.status
+            if attempt.stable and attempt.lost:
+                self.report_lost_session()
+            if decision.action is Action.RECONNECT:
+                if not self.wait_to_reconnect(attempt, decision.delay):
+                    return attempt.status
             else:
-                if lost and established and failures >= len(RECONNECT_DELAYS):
-                    print(f'\nStopped reconnecting to {self.host} after {failures} attempts.')
-                if not ask_to_reconnect(self.host, status):
-                    return status
-                failures = 0
+                if decision.action is Action.GIVE_UP:
+                    attempts = f'{decision.failures} attempt{"" if decision.failures == 1 else "s"}'
+                    print(f'\nStopped reconnecting to {self.host} after {attempts}.')
+                if not ask_to_reconnect(self.host, attempt.status):
+                    return attempt.status
             reconnect = True
 
 
