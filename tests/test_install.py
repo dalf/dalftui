@@ -392,7 +392,8 @@ class PromptTests(DisposableSetup):
         self.assertFalse(self.paths.bashrc.is_symlink())
         self.assertEqual(stat.S_IMODE(self.paths.bashrc.stat().st_mode), 0o600)
         self.assertEqual((store / 'bashrc').read_text(), 'export TOKEN=secret\n')
-        with redirect_stdout(io.StringIO()):
+        # The files are checked, not the programs installed on the test machine.
+        with redirect_stdout(io.StringIO()), patch.object(setup, 'dependencies'):
             self.assertEqual(setup.check(self.paths, self.repo, profile='server'), 0)
             setup.uninstall(self.paths)
         self.assertEqual(self.paths.bashrc.read_text(), 'export TOKEN=secret\n')
